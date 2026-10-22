@@ -10,6 +10,16 @@
 
 namespace nix {
 
+struct BuiltinBuilderContext;
+
+/**
+ * Read the netrc and CA bundle that `builtin:fetchurl` needs, before a
+ * sandbox hides them.
+ */
+void readFetchurlSecrets(BuiltinBuilderContext & ctx);
+
+[[noreturn]] void runBuiltinBuilder(const BuiltinBuilderContext & ctx);
+
 /**
  * This class represents the state for building locally on Unix.
  *
