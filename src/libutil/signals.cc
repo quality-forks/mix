@@ -42,6 +42,10 @@ struct SignalCallbacks
     std::map<SignalType, std::map<Token, fun<void()>>> callbacks;
 };
 
+static Sync<SignalCallbacks> * _signalCallbacks = nullptr;
+
+static std::mutex * callbackMutex = nullptr;
+
 /* Required to avoid static initialization order fiasco. This allows global
    objects to safely register callbacks. */
 static Sync<SignalCallbacks> & getSignalCallbacks()
@@ -49,7 +53,8 @@ static Sync<SignalCallbacks> & getSignalCallbacks()
     /* Intentionally leak, according to the Construct On First Use Idiom.
        An alternative is to use the Nifty Counter Idiom, but
        SignalCallbacks' destructor is not very important. */
-    static Sync<SignalCallbacks> * _signalCallbacks = new Sync<SignalCallbacks>();
+    static bool constructed = (_signalCallbacks = new Sync<SignalCallbacks>(), true);
+    (void) constructed;
     return *_signalCallbacks;
 }
 
@@ -59,11 +64,24 @@ static Sync<SignalCallbacks> & getSignalCallbacks()
    destroyed right after deregistration. */
 static std::mutex & getCallbackMutex()
 {
-    static std::mutex * callbackMutex = new std::mutex();
+    static bool constructed = (callbackMutex = new std::mutex(), true);
+    (void) constructed;
     return *callbackMutex;
 }
 
 } // namespace
+
+#ifndef _WIN32
+
+void unix::forgetSignalCallbacks()
+{
+    getSignalCallbacks();
+    getCallbackMutex();
+    _signalCallbacks = new Sync<SignalCallbacks>();
+    callbackMutex = new std::mutex();
+}
+
+#endif
 
 namespace detail {
 
