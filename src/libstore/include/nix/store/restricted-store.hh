@@ -77,6 +77,12 @@ public:
     virtual void submitOutput(const SingleDerivedPath & path, const OutputName & output) = 0;
 
     /**
+     * The build directory as the builder sees it, and a descriptor of it
+     * on the host.
+     */
+    virtual std::pair<std::filesystem::path, Descriptor> buildDir() = 0;
+
+    /**
      * Add 'path' to the set of paths that may be referenced by the
      * outputs, and make it appear in the sandbox.
      */
