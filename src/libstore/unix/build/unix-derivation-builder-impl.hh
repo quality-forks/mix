@@ -79,6 +79,13 @@ protected:
      */
     AutoCloseFD tmpDirFd;
 
+    /**
+     * The path of the pseudoterminal slave. The forked child reads it
+     * from here because macOS ptsname() needs a mutex that another
+     * goal thread may hold at fork, leaving the child's copy locked.
+     */
+    std::string slaveName;
+
     typedef StringMap Environment;
     Environment env;
 

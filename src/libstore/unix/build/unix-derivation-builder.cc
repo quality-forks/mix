@@ -405,7 +405,7 @@ std::optional<Descriptor> UnixDerivationBuilderImpl::startBuild()
     if (!builderOut)
         throw SysError("opening pseudoterminal master");
 
-    std::string slaveName = getPtsName(builderOut.get());
+    slaveName = getPtsName(builderOut.get());
 
     if (buildUser) {
         chmod(slaveName, 0600);
@@ -519,8 +519,6 @@ void UnixDerivationBuilderImpl::prepareSandbox()
 
 AutoCloseFD UnixDerivationBuilderImpl::openRawSlave()
 {
-    std::string slaveName = getPtsName(builderOut.get());
-
     AutoCloseFD slave = open(slaveName.c_str(), O_RDWR | O_NOCTTY | O_CLOEXEC);
     if (!slave)
         throw SysError("opening pseudoterminal slave");
