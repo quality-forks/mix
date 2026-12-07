@@ -632,7 +632,7 @@ void ChrootLinuxDerivationBuilder::startChild(Descriptor builderOut)
         /* We need to open the slave early, before
            CLONE_NEWUSER. Otherwise we get EPERM when running as
            root. */
-        openSlave(builderOut);
+        openSlave();
 
         try {
             /* Drop additional groups here because we can't do it

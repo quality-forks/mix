@@ -381,7 +381,7 @@ AutoCloseFD UnixDerivationBuilderImpl::startBuild()
     if (!builderOut)
         throw SysError("opening pseudoterminal master");
 
-    std::string slaveName = getPtsName(builderOut.get());
+    slaveName = getPtsName(builderOut.get());
 
     if (buildUser) {
         chmod(slaveName, 0600);
@@ -491,10 +491,8 @@ void UnixDerivationBuilderImpl::prepareSandbox()
         throw Error("feature 'uid-range' is not supported on this platform");
 }
 
-void UnixDerivationBuilderImpl::openSlave(Descriptor builderOut)
+void UnixDerivationBuilderImpl::openSlave()
 {
-    std::string slaveName = getPtsName(builderOut);
-
     AutoCloseFD slave = open(slaveName.c_str(), O_RDWR | O_NOCTTY | O_CLOEXEC);
     if (!slave)
         throw SysError("opening pseudoterminal slave");
@@ -547,8 +545,8 @@ void UnixDerivationBuilderImpl::startChild(Descriptor builderOut)
 #endif
     };
 
-    pid = startProcess([this, builderOut, args = std::move(args)]() {
-        openSlave(builderOut);
+    pid = startProcess([this, args = std::move(args)]() {
+        openSlave();
         runChild(std::move(args));
     });
 }
