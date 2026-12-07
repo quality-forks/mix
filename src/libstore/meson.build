@@ -391,10 +391,10 @@ this_library = library(
 
 install_headers(headers, subdir : 'nix/store', preserve_path : true)
 
-if host_machine.system() == 'linux'
+if host_machine.system() in [ 'linux', 'darwin' ]
   sandbox_helper = executable(
     'nix-sandbox-helper',
-    'linux/sandbox-helper-main.cc',
+    host_machine.system() / 'sandbox-helper-main.cc',
     include_directories : include_dirs,
     link_with : this_library,
     dependencies : deps_public + deps_public_no_pkgconfig,

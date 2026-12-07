@@ -1,8 +1,28 @@
 #include "unix-derivation-builder-impl.hh"
 #include "darwin-derivation-builder.hh"
+#include "sandbox-helper.hh"
+#include "unix/build/child-impl.hh"
 
+#include "store-config-private.hh"
+
+#include "nix/store/builtins.hh"
+#include "nix/store/globals.hh"
+#include "nix/util/config-global.hh"
+#include "nix/util/environment-variables.hh"
+#include "nix/util/file-descriptor.hh"
+#include "nix/util/finally.hh"
+#include "nix/util/logging.hh"
+#include "nix/util/processes.hh"
+#include "nix/util/util.hh"
+
+#include <nlohmann/json.hpp>
+
+#include <crt_externs.h>
 #include <map>
+#include <signal.h>
 #include <spawn.h>
+#include <sys/resource.h>
+#include <unistd.h>
 #include <sys/sysctl.h>
 #include <sandbox.h>
 #include <sys/ipc.h>
@@ -54,10 +74,8 @@ void DarwinDerivationBuilder::prepareSandbox()
     pathsInChroot = getPathsInSandbox();
 }
 
-void DarwinDerivationBuilder::setUser()
+std::string DarwinDerivationBuilder::makeSandboxProfile()
 {
-    UnixDerivationBuilderImpl::setUser();
-
     /* This has to appear before import statements. */
     std::string sandboxProfile = "(version 1)\n";
 
@@ -207,37 +225,131 @@ void DarwinDerivationBuilder::setUser()
     debug("Generated sandbox profile:");
     debug(sandboxProfile);
 
-    /* The tmpDir in scope points at the temporary build directory for our derivation. Some packages try different
-       mechanisms to find temporary directories, so we want to open up a broader place for them to put their files,
-       if needed. */
-    std::filesystem::path globalTmpDir = canonPath(defaultTempDir().native(), true);
-
-    /* They don't like trailing slashes on subpath directives */
-    std::string globalTmpDirStr = globalTmpDir.native();
-    while (!globalTmpDirStr.empty() && globalTmpDirStr.back() == '/')
-        globalTmpDirStr.pop_back();
-
-    if (getEnv("_NIX_TEST_NO_SANDBOX") != "1") {
-        Strings sandboxArgs;
-        sandboxArgs.push_back("_NIX_BUILD_TOP");
-        sandboxArgs.push_back(tmpDir.native());
-        sandboxArgs.push_back("_GLOBAL_TMP_DIR");
-        sandboxArgs.push_back(globalTmpDirStr);
-        if (drvOptions.allowLocalNetworking) {
-            sandboxArgs.push_back("_ALLOW_LOCAL_NETWORKING");
-            sandboxArgs.push_back("1");
-        }
-        char * sandbox_errbuf = nullptr;
-        if (sandbox_init_with_parameters(
-                sandboxProfile.c_str(), 0, stringsToCharPtrs(sandboxArgs).data(), &sandbox_errbuf)) {
-            writeFull(
-                STDERR_FILENO, fmt("failed to configure sandbox: %s\n", sandbox_errbuf ? sandbox_errbuf : "(null)"));
-            _exit(1);
-        }
-    }
+    return sandboxProfile;
 }
 
-void DarwinDerivationBuilder::execBuilder(const Strings & args, const Strings & envStrs)
+namespace {
+
+/**
+ * The descriptor the sandbox helper reads its spec from, besides the
+ * pseudoterminal on its standard error.
+ */
+constexpr Descriptor specFd = 3;
+
+struct BuildUserIds
+{
+    uid_t uid;
+    gid_t gid;
+    std::vector<gid_t> groups;
+};
+
+struct SandboxBuiltin
+{
+    nlohmann::json drv;
+    std::map<std::string, std::string> outputs;
+    Strings hashedMirrors;
+    /**
+     * The settings that differ from their defaults, which the builtins
+     * read as globals.
+     */
+    std::map<std::string, std::string> settings;
+#if NIX_WITH_AWS_AUTH
+    std::optional<AwsCredentials> awsCredentials;
+#endif
+};
+
+struct SandboxSpec
+{
+    Verbosity verbosity;
+    std::filesystem::path tmpDirInSandbox;
+    std::optional<BuildUserIds> user;
+    std::optional<std::string> profile;
+    Strings profileParams;
+    std::string platform;
+    std::string builder;
+    Strings args;
+    Strings env;
+    std::optional<SandboxBuiltin> builtin;
+};
+
+nlohmann::json toJson(const SandboxSpec & spec)
+{
+    nlohmann::json json{
+        {"verbosity", spec.verbosity},
+        {"tmpDirInSandbox", spec.tmpDirInSandbox.native()},
+        {"profile", spec.profile ? nlohmann::json(*spec.profile) : nlohmann::json()},
+        {"profileParams", spec.profileParams},
+        {"platform", spec.platform},
+        {"builder", spec.builder},
+        {"args", spec.args},
+        {"env", spec.env},
+    };
+
+    if (auto & user = spec.user)
+        json["user"] = {{"uid", user->uid}, {"gid", user->gid}, {"groups", user->groups}};
+
+    if (auto & builtin = spec.builtin) {
+        json["builtin"] = {
+            {"drv", builtin->drv},
+            {"outputs", builtin->outputs},
+            {"hashedMirrors", builtin->hashedMirrors},
+            {"settings", builtin->settings},
+        };
+#if NIX_WITH_AWS_AUTH
+        if (auto & credentials = builtin->awsCredentials)
+            json["builtin"]["awsCredentials"] = {
+                {"accessKeyId", credentials->accessKeyId},
+                {"secretAccessKey", credentials->secretAccessKey},
+                {"sessionToken",
+                 credentials->sessionToken ? nlohmann::json(*credentials->sessionToken) : nlohmann::json()},
+            };
+#endif
+    }
+
+    return json;
+}
+
+SandboxSpec sandboxSpecFromJson(const nlohmann::json & json)
+{
+    std::optional<BuildUserIds> user;
+    if (auto found = json.find("user"); found != json.end())
+        user = BuildUserIds{.uid = found->at("uid"), .gid = found->at("gid"), .groups = found->at("groups")};
+
+    std::optional<SandboxBuiltin> builtin;
+    if (auto found = json.find("builtin"); found != json.end()) {
+        builtin = SandboxBuiltin{
+            .drv = found->at("drv"),
+            .outputs = found->at("outputs"),
+            .hashedMirrors = found->at("hashedMirrors"),
+            .settings = found->at("settings"),
+        };
+#if NIX_WITH_AWS_AUTH
+        if (auto credentials = found->find("awsCredentials"); credentials != found->end()) {
+            auto & token = credentials->at("sessionToken");
+            builtin->awsCredentials = AwsCredentials(
+                credentials->at("accessKeyId"),
+                credentials->at("secretAccessKey"),
+                token.is_null() ? std::nullopt : std::optional<std::string>(token));
+        }
+#endif
+    }
+
+    auto & profile = json.at("profile");
+    return SandboxSpec{
+        .verbosity = json.at("verbosity"),
+        .tmpDirInSandbox = json.at("tmpDirInSandbox").get<std::string>(),
+        .user = std::move(user),
+        .profile = profile.is_null() ? std::nullopt : std::optional<std::string>(profile),
+        .profileParams = json.at("profileParams"),
+        .platform = json.at("platform"),
+        .builder = json.at("builder"),
+        .args = json.at("args"),
+        .env = json.at("env"),
+        .builtin = std::move(builtin),
+    };
+}
+
+[[noreturn]] void execBuilder(const SandboxSpec & spec)
 {
     posix_spawnattr_t attrp;
 
@@ -247,20 +359,228 @@ void DarwinDerivationBuilder::execBuilder(const Strings & args, const Strings & 
     if (posix_spawnattr_setflags(&attrp, POSIX_SPAWN_SETEXEC))
         throw SysError("failed to initialize builder");
 
-    if (drv.platform == "aarch64-darwin") {
+    if (spec.platform == "aarch64-darwin") {
         // Unset kern.curproc_arch_affinity so we can escape Rosetta
         int affinity = 0;
         sysctlbyname("kern.curproc_arch_affinity", NULL, NULL, &affinity, sizeof(affinity));
 
         cpu_type_t cpu = CPU_TYPE_ARM64;
         posix_spawnattr_setbinpref_np(&attrp, 1, &cpu, NULL);
-    } else if (drv.platform == "x86_64-darwin") {
+    } else if (spec.platform == "x86_64-darwin") {
         cpu_type_t cpu = CPU_TYPE_X86_64;
         posix_spawnattr_setbinpref_np(&attrp, 1, &cpu, NULL);
     }
 
-    posix_spawn(
-        NULL, drv.builder.c_str(), NULL, &attrp, stringsToCharPtrs(args).data(), stringsToCharPtrs(envStrs).data());
+    int err = posix_spawn(
+        NULL,
+        spec.builder.c_str(),
+        NULL,
+        &attrp,
+        stringsToCharPtrs(spec.args).data(),
+        stringsToCharPtrs(spec.env).data());
+    throw SysError(err, "executing '%1%'", spec.builder);
+}
+
+[[noreturn]] void runSandboxed(const SandboxSpec & spec)
+{
+    bool sendException = true;
+
+    try {
+        commonChildInit();
+
+        std::optional<BasicDerivation> drv;
+        std::optional<BuiltinBuilderContext> ctx;
+        if (auto & builtin = spec.builtin) {
+            drv = nlohmann::adl_serializer<BasicDerivation>::from_json(builtin->drv);
+            ctx.emplace(
+                BuiltinBuilderContext{
+                    .drv = *drv,
+                    .outputs = builtin->outputs,
+                    .hashedMirrors = builtin->hashedMirrors,
+                    .tmpDirInSandbox = spec.tmpDirInSandbox,
+#if NIX_WITH_AWS_AUTH
+                    .awsCredentials = builtin->awsCredentials,
+#endif
+                });
+            readFetchurlSecrets(*ctx);
+        }
+
+        if (chdir(spec.tmpDirInSandbox.c_str()) == -1)
+            throw SysError("changing into %1%", PathFmt(spec.tmpDirInSandbox));
+
+        unix::closeExtraFDs();
+
+        struct rlimit limit = {0, RLIM_INFINITY};
+        setrlimit(RLIMIT_CORE, &limit);
+
+        umask(0022);
+
+        if (auto & user = spec.user) {
+            if (setgroups(user->groups.size(), user->groups.data()) == -1)
+                throw SysError("cannot set supplementary groups of build user");
+
+            if (setgid(user->gid) == -1 || getgid() != user->gid || getegid() != user->gid)
+                throw SysError("setgid failed");
+
+            if (setuid(user->uid) == -1 || getuid() != user->uid || geteuid() != user->uid)
+                throw SysError("setuid failed");
+        }
+
+        if (auto & profile = spec.profile) {
+            char * sandboxError = nullptr;
+            if (sandbox_init_with_parameters(
+                    profile->c_str(), 0, stringsToCharPtrs(spec.profileParams).data(), &sandboxError))
+                throw Error("failed to configure sandbox: %s", sandboxError ? sandboxError : "(null)");
+        }
+
+        writeFull(STDERR_FILENO, std::string("\2\n"));
+
+        sendException = false;
+
+        if (ctx)
+            runBuiltinBuilder(*ctx);
+
+        execBuilder(spec);
+
+    } catch (...) {
+        handleChildException(sendException);
+        _exit(1);
+    }
+}
+
+} // namespace
+
+void DarwinDerivationBuilder::prepareChild()
+{
+    auto & localSettings = store->getLocalSettings();
+
+    SandboxSpec spec{
+        .verbosity = verbosity,
+        .tmpDirInSandbox = tmpDirInSandbox(),
+        .platform = drv.platform,
+        .builder = drv.builder,
+    };
+
+    if (buildUser)
+        spec.user = BuildUserIds{
+            .uid = buildUser->getUID(),
+            .gid = buildUser->getGID(),
+            .groups = buildUser->getSupplementaryGIDs(),
+        };
+
+    if (getEnv("_NIX_TEST_NO_SANDBOX") != "1") {
+        spec.profile = makeSandboxProfile();
+
+        /* The tmpDir in scope points at the temporary build directory for our derivation. Some packages try
+           different mechanisms to find temporary directories, so we want to open up a broader place for them to put
+           their files, if needed. */
+        std::string globalTmpDir = canonPath(defaultTempDir().native(), true).native();
+
+        /* They don't like trailing slashes on subpath directives */
+        while (!globalTmpDir.empty() && globalTmpDir.back() == '/')
+            globalTmpDir.pop_back();
+
+        spec.profileParams = {"_NIX_BUILD_TOP", tmpDir.native(), "_GLOBAL_TMP_DIR", globalTmpDir};
+        if (drvOptions.allowLocalNetworking)
+            spec.profileParams.insert(spec.profileParams.end(), {"_ALLOW_LOCAL_NETWORKING", "1"});
+    }
+
+    if (drv.isBuiltin()) {
+        std::map<std::string, AbstractConfig::SettingInfo> overridden;
+        globalConfig.getSettings(overridden, true);
+
+        auto & builtin = spec.builtin.emplace(
+            SandboxBuiltin{
+                .drv = drv,
+                .hashedMirrors = localSettings.hashedMirrors,
+#if NIX_WITH_AWS_AUTH
+                .awsCredentials = preResolveAwsCredentials(),
+#endif
+            });
+        for (auto & [name, setting] : overridden)
+            builtin.settings.emplace(name, setting.value);
+        for (auto & [name, _] : drv.outputs)
+            builtin.outputs.emplace(name, store->printStorePath(scratchOutputs.at(name)));
+    } else {
+        StringRewriter rewrites(inputRewrites);
+        spec.args.push_back(std::string(baseNameOf(drv.builder)));
+        for (auto & arg : drv.args)
+            spec.args.push_back(rewrites(arg));
+        for (auto & [name, value] : env)
+            spec.env.push_back(rewrites(name + "=" + value));
+    }
+
+    sandboxSpec = toJson(spec).dump();
+    slave = openRawSlave();
+}
+
+void DarwinDerivationBuilder::startChild()
+{
+    Pipe specPipe;
+    specPipe.create();
+
+    posix_spawn_file_actions_t actions;
+    if (int err = posix_spawn_file_actions_init(&actions))
+        throw SysError(err, "initializing the sandbox helper's descriptors");
+    Finally destroyActions([&] { posix_spawn_file_actions_destroy(&actions); });
+    if (int err = posix_spawn_file_actions_adddup2(&actions, slave.get(), STDERR_FILENO))
+        throw SysError(err, "passing the pseudoterminal to the sandbox helper");
+    if (int err = posix_spawn_file_actions_adddup2(&actions, specPipe.readSide.get(), specFd))
+        throw SysError(err, "passing the spec to the sandbox helper");
+
+    posix_spawnattr_t attr;
+    if (int err = posix_spawnattr_init(&attr))
+        throw SysError(err, "initializing the sandbox helper's attributes");
+    Finally destroyAttr([&] { posix_spawnattr_destroy(&attr); });
+    sigset_t allSignals, noSignals;
+    sigfillset(&allSignals);
+    sigemptyset(&noSignals);
+    posix_spawnattr_setsigdefault(&attr, &allSignals);
+    posix_spawnattr_setsigmask(&attr, &noSignals);
+    if (int err = posix_spawnattr_setflags(
+            &attr, POSIX_SPAWN_CLOEXEC_DEFAULT | POSIX_SPAWN_SETSIGDEF | POSIX_SPAWN_SETSIGMASK))
+        throw SysError(err, "setting the sandbox helper's attributes");
+
+    auto program = getEnvNonEmpty("_NIX_SANDBOX_HELPER").value_or(NIX_SANDBOX_HELPER);
+    char * argv[] = {program.data(), nullptr};
+    pid_t child;
+    if (int err = posix_spawn(&child, program.c_str(), &actions, &attr, argv, *_NSGetEnviron()))
+        throw SysError(err, "starting the sandbox helper %s", PathFmt(program));
+    pid = child;
+
+    slave.close();
+    specPipe.readSide.close();
+
+    /* A helper that died before reading the spec reports why on the pseudoterminal. */
+    try {
+        writeFull(specPipe.writeSide.get(), sandboxSpec);
+    } catch (SysError &) {
+    }
+    sandboxSpec.clear();
+}
+
+void sandboxHelperMain()
+{
+    logger = makeSimpleLogger().release();
+
+    try {
+        auto spec = [] {
+            AutoCloseFD specFile = specFd;
+            return sandboxSpecFromJson(nlohmann::json::parse(drainFD(specFile.get())));
+        }();
+        verbosity = spec.verbosity;
+
+        if (spec.builtin) {
+            initLibStore(false);
+            for (auto & [name, value] : spec.builtin->settings)
+                globalConfig.set(name, value);
+        }
+
+        runSandboxed(spec);
+    } catch (...) {
+        handleChildException(true);
+        _exit(1);
+    }
 }
 
 void DarwinDerivationBuilder::cleanupSysVIPCForUser(uid_t uid)
