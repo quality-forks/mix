@@ -8,6 +8,7 @@
 #include "nix/store/builtins.hh"
 #include "nix/store/globals.hh"
 #include "nix/util/config-global.hh"
+#include "nix/util/current-process.hh"
 #include "nix/util/environment-variables.hh"
 #include "nix/util/file-descriptor.hh"
 #include "nix/util/finally.hh"
@@ -540,6 +541,12 @@ void DarwinDerivationBuilder::startChild()
     if (int err = posix_spawn_file_actions_init(&actions))
         throw SysError(err, "initializing the sandbox helper's descriptors");
     Finally destroyActions([&] { posix_spawn_file_actions_destroy(&actions); });
+    /* commonChildInit() reroutes stdin by opening /dev/null and closing
+       the new descriptor, which closes stdin when 0 was the free slot. */
+    if (int err = posix_spawn_file_actions_addopen(&actions, STDIN_FILENO, "/dev/null", O_RDWR, 0))
+        throw SysError(err, "giving the sandbox helper a stdin");
+    if (int err = posix_spawn_file_actions_adddup2(&actions, slave.get(), STDOUT_FILENO))
+        throw SysError(err, "passing the pseudoterminal to the sandbox helper");
     if (int err = posix_spawn_file_actions_adddup2(&actions, slave.get(), STDERR_FILENO))
         throw SysError(err, "passing the pseudoterminal to the sandbox helper");
     if (int err = posix_spawn_file_actions_adddup2(&actions, specPipe.readSide.get(), specFd))
