@@ -265,6 +265,7 @@ struct SandboxSpec
     std::optional<BuildUserIds> user;
     std::optional<std::string> profile;
     Strings profileParams;
+    std::optional<rlim_t> stackSize;
     std::string platform;
     std::string builder;
     Strings args;
@@ -279,6 +280,7 @@ nlohmann::json toJson(const SandboxSpec & spec)
         {"tmpDirInSandbox", spec.tmpDirInSandbox.native()},
         {"profile", spec.profile ? nlohmann::json(*spec.profile) : nlohmann::json()},
         {"profileParams", spec.profileParams},
+        {"stackSize", spec.stackSize ? nlohmann::json(*spec.stackSize) : nlohmann::json()},
         {"platform", spec.platform},
         {"builder", spec.builder},
         {"args", spec.args},
@@ -335,12 +337,14 @@ SandboxSpec sandboxSpecFromJson(const nlohmann::json & json)
     }
 
     auto & profile = json.at("profile");
+    auto & stackSize = json.at("stackSize");
     return SandboxSpec{
         .verbosity = json.at("verbosity"),
         .tmpDirInSandbox = json.at("tmpDirInSandbox").get<std::string>(),
         .user = std::move(user),
         .profile = profile.is_null() ? std::nullopt : std::optional<std::string>(profile),
         .profileParams = json.at("profileParams"),
+        .stackSize = stackSize.is_null() ? std::nullopt : std::optional<rlim_t>(stackSize.get<rlim_t>()),
         .platform = json.at("platform"),
         .builder = json.at("builder"),
         .args = json.at("args"),
@@ -391,7 +395,11 @@ SandboxSpec sandboxSpecFromJson(const nlohmann::json & json)
         std::optional<BasicDerivation> drv;
         std::optional<BuiltinBuilderContext> ctx;
         if (auto & builtin = spec.builtin) {
-            drv = nlohmann::adl_serializer<BasicDerivation>::from_json(builtin->drv);
+            /* The daemon already accepted the derivation, and its client's
+               experimental features never reach this process. */
+            ExperimentalFeatureSettings allFeatures;
+            allFeatures.experimentalFeatures = allExperimentalFeatures();
+            drv = nlohmann::adl_serializer<BasicDerivation>::from_json(builtin->drv, allFeatures);
             ctx.emplace(
                 BuiltinBuilderContext{
                     .drv = *drv,
@@ -412,6 +420,11 @@ SandboxSpec sandboxSpecFromJson(const nlohmann::json & json)
 
         struct rlimit limit = {0, RLIM_INFINITY};
         setrlimit(RLIMIT_CORE, &limit);
+
+        if (auto stackSize = spec.stackSize; stackSize && getrlimit(RLIMIT_STACK, &limit) == 0) {
+            limit.rlim_cur = *stackSize;
+            setrlimit(RLIMIT_STACK, &limit);
+        }
 
         umask(0022);
 
@@ -485,9 +498,13 @@ void DarwinDerivationBuilder::prepareChild()
             spec.profileParams.insert(spec.profileParams.end(), {"_ALLOW_LOCAL_NETWORKING", "1"});
     }
 
+    spec.stackSize = getInheritedProcessContext().stackSize;
+
     if (drv.isBuiltin()) {
-        std::map<std::string, AbstractConfig::SettingInfo> overridden;
-        globalConfig.getSettings(overridden, true);
+        /* All of them, since the helper does not read nix.conf and the
+           daemon does not count its values as overridden. */
+        std::map<std::string, AbstractConfig::SettingInfo> current;
+        globalConfig.getSettings(current);
 
         auto & builtin = spec.builtin.emplace(
             SandboxBuiltin{
@@ -497,7 +514,7 @@ void DarwinDerivationBuilder::prepareChild()
                 .awsCredentials = preResolveAwsCredentials(),
 #endif
             });
-        for (auto & [name, setting] : overridden)
+        for (auto & [name, setting] : current)
             builtin.settings.emplace(name, setting.value);
         for (auto & [name, _] : drv.outputs)
             builtin.outputs.emplace(name, store->printStorePath(scratchOutputs.at(name)));
@@ -532,11 +549,14 @@ void DarwinDerivationBuilder::startChild()
     if (int err = posix_spawnattr_init(&attr))
         throw SysError(err, "initializing the sandbox helper's attributes");
     Finally destroyAttr([&] { posix_spawnattr_destroy(&attr); });
-    sigset_t allSignals, noSignals;
+    sigset_t allSignals, signalMask;
     sigfillset(&allSignals);
-    sigemptyset(&noSignals);
+    if (auto inherited = getInheritedProcessContext().signalMask)
+        signalMask = *inherited;
+    else
+        sigemptyset(&signalMask);
     posix_spawnattr_setsigdefault(&attr, &allSignals);
-    posix_spawnattr_setsigmask(&attr, &noSignals);
+    posix_spawnattr_setsigmask(&attr, &signalMask);
     if (int err = posix_spawnattr_setflags(
             &attr, POSIX_SPAWN_CLOEXEC_DEFAULT | POSIX_SPAWN_SETSIGDEF | POSIX_SPAWN_SETSIGMASK))
         throw SysError(err, "setting the sandbox helper's attributes");
@@ -570,9 +590,12 @@ void sandboxHelperMain()
         }();
         verbosity = spec.verbosity;
 
-        if (spec.builtin) {
+        if (auto & builtin = spec.builtin) {
             initLibStore(false);
-            for (auto & [name, value] : spec.builtin->settings)
+            /* Settings gated by an experimental feature need it first. */
+            if (auto features = get(builtin->settings, "experimental-features"))
+                globalConfig.set("experimental-features", *features);
+            for (auto & [name, value] : builtin->settings)
                 globalConfig.set(name, value);
         }
 

@@ -298,6 +298,14 @@ const std::optional<ExperimentalFeature> parseExperimentalFeature(const std::str
         return std::nullopt;
 }
 
+std::set<ExperimentalFeature> allExperimentalFeatures()
+{
+    std::set<ExperimentalFeature> res;
+    for (auto & xpFeature : xpFeatureDetails)
+        res.insert(xpFeature.tag);
+    return res;
+}
+
 std::string_view showExperimentalFeature(const ExperimentalFeature tag)
 {
     assert((size_t) tag < xpFeatureDetails.size());

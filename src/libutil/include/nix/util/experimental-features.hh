@@ -74,6 +74,8 @@ std::ostream & operator<<(std::ostream & str, const ExperimentalFeature & featur
  */
 std::set<ExperimentalFeature> parseFeatures(const StringSet &);
 
+std::set<ExperimentalFeature> allExperimentalFeatures();
+
 /**
  * An experimental feature was required for some (experimental)
  * operation, but was not enabled.

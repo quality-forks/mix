@@ -6,6 +6,7 @@
 #include <chrono>
 
 #ifndef _WIN32
+#  include <signal.h>
 #  include <sys/resource.h>
 #endif
 
@@ -40,6 +41,20 @@ void ensureStackSizeAtLeast(size_t stackSize);
  * See unix::startSignalHandlerThread(), unix::saveSignalMask().
  */
 void restoreProcessContext(bool restoreMounts = true);
+
+#ifndef _WIN32
+/**
+ * What restoreProcessContext() would restore, for a child that is
+ * spawned rather than forked and so cannot call it.
+ */
+struct InheritedProcessContext
+{
+    std::optional<rlim_t> stackSize;
+    std::optional<sigset_t> signalMask;
+};
+
+InheritedProcessContext getInheritedProcessContext();
+#endif
 
 /**
  * @return the path of the current executable.

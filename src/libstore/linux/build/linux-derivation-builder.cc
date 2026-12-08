@@ -1065,8 +1065,10 @@ void ChrootLinuxDerivationBuilder::prepareChild()
     };
 
     if (drv.isBuiltin()) {
-        std::map<std::string, AbstractConfig::SettingInfo> overridden;
-        globalConfig.getSettings(overridden, true);
+        /* All of them, since the helper does not read nix.conf and the
+           daemon does not count its values as overridden. */
+        std::map<std::string, AbstractConfig::SettingInfo> current;
+        globalConfig.getSettings(current);
 
         auto & builtin = spec.builtin.emplace(
             SandboxBuiltin{
@@ -1076,7 +1078,7 @@ void ChrootLinuxDerivationBuilder::prepareChild()
                 .awsCredentials = preResolveAwsCredentials(),
 #endif
             });
-        for (auto & [name, setting] : overridden)
+        for (auto & [name, setting] : current)
             builtin.settings.emplace(name, setting.value);
         for (auto & [name, _] : drv.outputs)
             builtin.outputs.emplace(name, store->printStorePath(scratchOutputs.at(name)));
@@ -1479,7 +1481,11 @@ static void enterSandbox(SandboxSpec & spec)
         std::optional<BasicDerivation> drv;
         std::optional<BuiltinBuilderContext> ctx;
         if (auto & builtin = spec.builtin) {
-            drv = nlohmann::adl_serializer<BasicDerivation>::from_json(builtin->drv);
+            /* The daemon already accepted the derivation, and its client's
+               experimental features never reach this process. */
+            ExperimentalFeatureSettings allFeatures;
+            allFeatures.experimentalFeatures = allExperimentalFeatures();
+            drv = nlohmann::adl_serializer<BasicDerivation>::from_json(builtin->drv, allFeatures);
             ctx.emplace(
                 BuiltinBuilderContext{
                     .drv = *drv,
@@ -1594,11 +1600,14 @@ void sandboxHelperMain()
         }();
         verbosity = spec.verbosity;
 
-        if (spec.builtin) {
+        if (auto & builtin = spec.builtin) {
             /* The builtins read their settings as globals and may need
-               the NSS libraries, which a chroot hides. */
+               the NSS libraries, which a chroot hides. Settings gated by
+               an experimental feature need it first. */
             initLibStore(false);
-            for (auto & [name, value] : spec.builtin->settings)
+            if (auto features = get(builtin->settings, "experimental-features"))
+                globalConfig.set("experimental-features", *features);
+            for (auto & [name, value] : builtin->settings)
                 globalConfig.set(name, value);
         }
 
