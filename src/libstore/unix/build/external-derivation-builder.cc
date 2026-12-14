@@ -2,7 +2,8 @@
 #include "nix/util/logging.hh"
 
 #include "unix-derivation-builder-impl.hh"
-#include "child-impl.hh"
+
+#include <fcntl.h>
 
 namespace nix {
 
@@ -83,35 +84,35 @@ struct ExternalDerivationBuilder : UnixDerivationBuilderImpl
         auto jsonFile = std::filesystem::path{topTmpDir} / "build.json";
         writeFile(jsonFile, json.dump());
 
-        pid = startProcess([&]() {
-            openSlave();
-            try {
-                commonChildInit();
+        auto slave = openRawSlave();
+        AutoCloseFD devNull = open("/dev/null", O_RDWR | O_CLOEXEC);
+        if (!devNull)
+            throw SysError("opening /dev/null");
+        std::vector<FdRedirection> fds{
+            {devNull.get(), STDIN_FILENO},
+            {slave.get(), STDOUT_FILENO},
+            {slave.get(), STDERR_FILENO},
+        };
 
-                Strings args = {externalBuilder.program};
+        chownToBuilder(topTmpDir);
 
-                if (!externalBuilder.args.empty()) {
-                    args.insert(args.end(), externalBuilder.args.begin(), externalBuilder.args.end());
-                }
+        OsStrings args(externalBuilder.args.begin(), externalBuilder.args.end());
+        args.push_back(jsonFile.native());
+        debug("executing external builder: %s %s", PathFmt(externalBuilder.program), concatStringsSep(" ", args));
 
-                args.insert(args.end(), jsonFile);
-
-                if (chdir(tmpDir.c_str()) == -1)
-                    throw SysError("changing into %1%", PathFmt(tmpDir));
-
-                chownToBuilder(topTmpDir);
-
-                setUser();
-
-                debug("executing external builder: %s", concatStringsSep(" ", args));
-                execv(externalBuilder.program.c_str(), stringsToCharPtrs(args).data());
-
-                throw SysError("executing %s", PathFmt(externalBuilder.program));
-            } catch (...) {
-                handleChildException(true);
-                _exit(1);
-            }
-        });
+        pid = spawnProgram(
+            {
+                .program = externalBuilder.program,
+                .lookupPath = false,
+                .args = std::move(args),
+                .uid = buildUser ? std::optional(buildUser->getUID()) : std::nullopt,
+                .gid = buildUser ? std::optional(buildUser->getGID()) : std::nullopt,
+                .groups = buildUser ? buildUser->getSupplementaryGIDs() : std::vector<gid_t>{},
+                .chdir = tmpDir,
+                .setSid = true,
+                .restoreMounts = false,
+            },
+            fds);
     }
 };
 

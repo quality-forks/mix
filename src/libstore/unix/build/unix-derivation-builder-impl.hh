@@ -211,6 +211,11 @@ protected:
     }
 
     /**
+     * Open the slave side of the pseudoterminal in raw mode.
+     */
+    AutoCloseFD openRawSlave();
+
+    /**
      * Open the slave side of the pseudoterminal and use it as stderr.
      */
     void openSlave();

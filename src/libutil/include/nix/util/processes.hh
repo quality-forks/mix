@@ -161,6 +161,7 @@ struct SpawnOptions
     std::optional<std::string> argv0;
     std::optional<uid_t> uid;
     std::optional<uid_t> gid;
+    std::vector<gid_t> groups;
 #endif
     std::optional<std::filesystem::path> chdir;
     std::optional<OsStringMap> environment;

@@ -491,7 +491,7 @@ void UnixDerivationBuilderImpl::prepareSandbox()
         throw Error("feature 'uid-range' is not supported on this platform");
 }
 
-void UnixDerivationBuilderImpl::openSlave()
+AutoCloseFD UnixDerivationBuilderImpl::openRawSlave()
 {
     AutoCloseFD slave = open(slaveName.c_str(), O_RDWR | O_NOCTTY | O_CLOEXEC);
     if (!slave)
@@ -507,7 +507,12 @@ void UnixDerivationBuilderImpl::openSlave()
     if (tcsetattr(slave.get(), TCSANOW, &term))
         throw SysError("putting pseudoterminal into raw mode");
 
-    if (dup2(slave.get(), STDERR_FILENO) == -1)
+    return slave;
+}
+
+void UnixDerivationBuilderImpl::openSlave()
+{
+    if (dup2(openRawSlave().get(), STDERR_FILENO) == -1)
         throw SysError("cannot pipe standard error into log file");
 }
 

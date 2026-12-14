@@ -57,6 +57,8 @@ struct ExecChildParams
     Descriptor errorPipe;
     bool setGid;
     gid_t gid;
+    const gid_t * groups;
+    size_t groupsSize;
     bool setUid;
     uid_t uid;
     bool dieWithParent;
@@ -245,8 +247,8 @@ struct ExecChildParams
     if (params.setGid && ::syscall(NIX_SYS_setgid, params.gid) == -1)
         dieWithErrno("setgid failed");
 
-    /* Drop all other groups if we're setgid. */
-    if (params.setGid && ::syscall(NIX_SYS_setgroups, 0, 0) == -1)
+    /* Keep only the requested groups if we're setgid. */
+    if (params.setGid && ::syscall(NIX_SYS_setgroups, params.groupsSize, params.groups) == -1)
         dieWithErrno("setgroups failed");
 
     if (params.setUid && ::syscall(NIX_SYS_setuid, params.uid) == -1)
@@ -353,6 +355,8 @@ Pid spawnProgram(const SpawnOptions & options, std::span<const FdRedirection> fd
         .setGid = options.gid.has_value(),
         /* The default is not used, but a bit sketchy to leave zero initialised so "nobody". */
         .gid = options.gid.value_or(65534),
+        .groups = options.groups.data(),
+        .groupsSize = options.groups.size(),
         .setUid = options.uid.has_value(),
         /* The default is not used, but a bit sketchy to leave zero initialised so "nobody". */
         .uid = options.uid.value_or(65534),

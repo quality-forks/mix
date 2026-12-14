@@ -175,6 +175,31 @@ pid_t Pid::release()
     return p;
 }
 
+#ifdef __linux__
+[[gnu::noinline]] static pid_t killUserInVFork(uid_t uid) noexcept
+{
+    pid_t pid = ::vfork();
+    if (pid != 0)
+        return pid;
+
+#  ifdef SYS_setuid32
+    if (::syscall(SYS_setuid32, uid) == -1)
+#  else
+    if (::syscall(SYS_setuid, uid) == -1)
+#  endif
+        ::_exit(1);
+
+    while (::kill(-1, SIGKILL) == -1) {
+        if (errno == ESRCH || errno == EPERM)
+            break;
+        if (errno != EINTR)
+            ::_exit(1);
+    }
+
+    ::_exit(0);
+}
+#endif
+
 void killUser(uid_t uid)
 {
     debug("killing all processes running under uid '%1%'", uid);
@@ -185,12 +210,17 @@ void killUser(uid_t uid)
        users to which the current process can send signals.  So we
        fork a process, switch to uid, and send a mass kill. */
 
+#ifdef __linux__
+    Pid pid = killUserInVFork(uid);
+    if (pid == -1)
+        throw SysError("unable to vfork");
+#else
     Pid pid = startProcess([&] {
         if (setuid(uid) == -1)
             throw SysError("setting uid");
 
         while (true) {
-#ifdef __APPLE__
+#  ifdef __APPLE__
             /* OSX's kill syscall takes a third parameter that, among
                other things, determines if kill(-1, signo) affects the
                calling process. In the OSX libc, it's set to true,
@@ -198,10 +228,10 @@ void killUser(uid_t uid)
                  */
             if (syscall(SYS_kill, -1, SIGKILL, false) == 0)
                 break;
-#else
+#  else
             if (kill(-1, SIGKILL) == 0)
                 break;
-#endif
+#  endif
             if (errno == ESRCH || errno == EPERM)
                 break; /* no more processes */
             if (errno != EINTR)
@@ -210,6 +240,7 @@ void killUser(uid_t uid)
 
         _exit(0);
     });
+#endif
 
     int status = pid.wait();
     if (status != 0)
@@ -377,8 +408,8 @@ Pid spawnProgram(const SpawnOptions & options, std::span<const FdRedirection> fd
                     throw SysError("chdir failed");
                 if (options.gid && setgid(*options.gid) == -1)
                     throw SysError("setgid failed");
-                /* Drop all other groups if we're setgid. */
-                if (options.gid && setgroups(0, 0) == -1)
+                /* Keep only the requested groups if we're setgid. */
+                if (options.gid && setgroups(options.groups.size(), options.groups.data()) == -1)
                     throw SysError("setgroups failed");
                 if (options.uid && setuid(*options.uid) == -1)
                     throw SysError("setuid failed");
