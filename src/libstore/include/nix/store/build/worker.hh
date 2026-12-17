@@ -8,6 +8,7 @@
 #include "nix/store/derived-path-map.hh"
 #include "nix/store/build/goal.hh"
 #include "nix/store/build-result.hh"
+#include "nix/store/machines.hh"
 #include "nix/store/realisation.hh"
 #include "nix/util/async.hh"
 
@@ -235,6 +236,8 @@ private:
      */
     std::map<StorePath, bool> pathContentsGoodCache;
 
+    std::optional<Machines> remoteMachines;
+
 public:
     /**
      * The pool to run substituters on, started on first use.
@@ -259,6 +262,20 @@ public:
      * Tracks different types of build failures for exit status computation.
      */
     ExitStatusFlags exitStatusFlags;
+
+    /**
+     * Derivations whose builder failed in this session. The goal maps drop
+     * a goal once it finishes, so each dependent that asks after the
+     * failure would otherwise build the derivation again.
+     */
+    std::set<StorePath> failedDerivations;
+
+    /**
+     * Failure messages already printed. Every dependent of a failed
+     * derivation asks after it again and fails the same way, so each
+     * message is printed once.
+     */
+    std::set<std::string> reportedFailures;
 
     Store & store;
     Store & evalStore;
@@ -294,6 +311,13 @@ public:
      * it answers with "decline-permanently", we don't try again.
      */
     bool tryBuildHook = true;
+
+    /**
+     * Whether a remote machine in `builders` could take a derivation for
+     * `system` needing `features`, which the build hook checks the same way
+     * before it looks for a free slot.
+     */
+    bool remoteMachineFits(const std::string & system, const StringSet & features);
 
     Worker(Store & store, Store & evalStore);
     ~Worker();

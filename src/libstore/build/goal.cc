@@ -73,7 +73,9 @@ void Goal::finish(std::exception_ptr ex, BuildResult result)
        reported by whoever ran the worker. */
     if (const auto * failure = buildResult ? buildResult->tryGetFailure() : nullptr;
         failure && failure->status != BuildResult::Failure::NoSubstituters) {
-        if (!preserveFailure && !worker.topGoals.count(shared_from_this()))
+        if (!preserveFailure && !worker.topGoals.count(shared_from_this())
+            && failure->status != BuildResult::Failure::CachedFailure
+            && worker.reportedFailures.insert(failure->info().msg.str()).second)
             logError(failure->info());
         else
             logErrorInfo(lvlDebug, failure->info());

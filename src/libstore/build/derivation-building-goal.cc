@@ -336,6 +336,14 @@ Goal::Co<BuildResult> DerivationBuildingGoal::init()
        recorded as the build goes. */
     BuildTimings timings;
 
+    if (buildMode == bmNormal && worker.failedDerivations.contains(drvPath))
+        co_return BuildResult{
+            .inner = BuildError(
+                BuildResult::Failure::CachedFailure,
+                "Cannot build '%s'.\nReason: " ANSI_RED "it failed earlier in this build" ANSI_NORMAL ".",
+                worker.store.printStorePath(drvPath)),
+        };
+
     auto result = co_await tryToBuild(timings);
 
     mcRunningBuilds.reset();
@@ -350,6 +358,9 @@ Goal::Co<BuildResult> DerivationBuildingGoal::init()
                 worker.exitStatusFlags.updateFromStatus(failure.status);
                 if (failure.status != BuildResult::Failure::DependencyFailed)
                     worker.failedBuilds++;
+                if (buildMode == bmNormal && failure.status != BuildResult::Failure::DependencyFailed
+                    && failure.status != BuildResult::Failure::TransientFailure)
+                    worker.failedDerivations.insert(drvPath);
             },
         },
         result);
@@ -1436,6 +1447,11 @@ HookReply DerivationBuildingGoal::tryBuildHook(const DerivationOptions<StorePath
        in the store until a hook accepts it. */
     if (worker.settings.buildHook.get().empty() || !worker.tryBuildHook
         || (&worker.evalStore != &worker.store && !worker.store.isValidPath(drvPath)))
+        return rpDecline;
+
+    /* The hook declines what no machine fits, and asking it blocks the
+       worker for a round trip. */
+    if (!worker.remoteMachineFits(drv->platform, drvOptions.getRequiredSystemFeatures(*drv)))
         return rpDecline;
 
     if (!worker.hook)
