@@ -43,8 +43,6 @@ struct DerivationGoal : public Goal
     OutputName wantedOutput;
 
     /**
-     * @param storeDerivation See `DerivationBuildingGoal`. This is just passed along.
-     *
      * @param inputOrigins For a resolved derivation, the deriving paths
      * its input store paths came from (see
      * `DerivationResolutionGoal::inputOrigins`), so that inputs which
@@ -56,7 +54,6 @@ struct DerivationGoal : public Goal
         const OutputName & wantedOutput,
         Worker & worker,
         BuildMode buildMode,
-        bool storeDerivation,
         std::map<StorePath, SingleDerivedPath::Built> inputOrigins = {});
     ~DerivationGoal() = default;
 
@@ -78,7 +75,7 @@ private:
     /**
      * The states.
      */
-    Co<BuildResult> init(bool storeDerivation, std::map<StorePath, SingleDerivedPath::Built> inputOrigins);
+    Co<BuildResult> init(std::map<StorePath, SingleDerivedPath::Built> inputOrigins);
 
     /**
      * Return `std::nullopt` if the output is unknown, e.g. un unbuilt

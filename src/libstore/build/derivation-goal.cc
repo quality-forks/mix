@@ -29,9 +29,8 @@ DerivationGoal::DerivationGoal(
     const OutputName & wantedOutput,
     Worker & worker,
     BuildMode buildMode,
-    bool storeDerivation,
     std::map<StorePath, SingleDerivedPath::Built> inputOrigins)
-    : Goal(worker, init(storeDerivation, std::move(inputOrigins)))
+    : Goal(worker, init(std::move(inputOrigins)))
     , drvPath(drvPath)
     , wantedOutput(wantedOutput)
     , drv{std::move(drv)}
@@ -46,7 +45,7 @@ DerivationGoal::DerivationGoal(
 }
 
 Goal::Co<BuildResult>
-DerivationGoal::init(bool storeDerivation, std::map<StorePath, SingleDerivedPath::Built> inputOrigins)
+DerivationGoal::init(std::map<StorePath, SingleDerivedPath::Built> inputOrigins)
 {
     trace("have derivation");
 
@@ -209,7 +208,6 @@ DerivationGoal::init(bool storeDerivation, std::map<StorePath, SingleDerivedPath
             make_ref<const Derivation>(unresolve(drvResolved)),
             wantedOutput,
             buildMode,
-            /*storeDerivation=*/true,
             resolutionGoal->inputOrigins);
 
         {
@@ -342,24 +340,6 @@ DerivationGoal::init(bool storeDerivation, std::map<StorePath, SingleDerivedPath
            */
         for (auto & path : obtained)
             assert(worker.store.isValidPath(path));
-    }
-
-    if (storeDerivation) {
-        assert(std::ranges::none_of(drv->inputs, [](const auto & input) {
-            return std::holds_alternative<SingleDerivedPath::Built>(input.raw());
-        }));
-        /* `writeDerivation` checks the derivation's references are valid,
-           so the eval store's sources must be copied over first. */
-        if (&worker.evalStore != &worker.store) {
-            RealisedPath::Set inputSrcs;
-            for (auto & i : resolvedDrv->inputs)
-                if (worker.evalStore.isValidPath(i))
-                    inputSrcs.insert(i);
-            copyClosure(worker.evalStore, worker.store, inputSrcs);
-        }
-        /* Store the resolved derivation, as part of the record of
-           what we're actually building */
-        worker.store.writeDerivation(unresolve(*resolvedDrv));
     }
 
     auto g = worker.makeDerivationBuildingGoal(drvPath, resolvedDrv, buildMode);
