@@ -67,6 +67,11 @@ private:
     const BuildMode buildMode;
 
     /**
+     * Whether the derivation sets `__capability`, once its options are read.
+     */
+    bool capability = false;
+
+    /**
      * The remainder is state held during the build.
      */
 
@@ -76,6 +81,7 @@ private:
      * The states.
      */
     Co<BuildResult> init(std::map<StorePath, SingleDerivedPath::Built> inputOrigins);
+    Co<BuildResult> haveDerivation(std::map<StorePath, SingleDerivedPath::Built> inputOrigins);
 
     /**
      * Return `std::nullopt` if the output is unknown, e.g. un unbuilt

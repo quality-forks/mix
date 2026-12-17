@@ -2,6 +2,7 @@
 #include "nix/store/build/helper-threads.hh"
 #include "nix/store/build/worker.hh"
 #include "nix/store/derivations.hh"
+#include "nix/store/derivation/options.hh"
 
 #include <ranges>
 #include <algorithm>
@@ -53,7 +54,44 @@ DerivationTrampolineGoal::~DerivationTrampolineGoal() {}
 Goal::Co<BuildResult> DerivationTrampolineGoal::haveToLoadFromStore()
 {
     auto [drvPath, drv] = co_await loadDerivation();
+
+    if (!co_await realiseRequiredCapabilities())
+        throw BuildError(
+            BuildResult::Failure::DependencyFailed,
+            "failed to realise the capabilities '%s' needs",
+            drvReq->to_string(worker.store));
+
     co_return co_await haveDerivation(std::move(drvPath), std::move(drv));
+}
+
+/* A produced derivation that is already valid is built without its
+   producer's goal running, so the capabilities the producer names are
+   realised here, which roots them before the produced build looks them up. */
+Goal::Co<bool> DerivationTrampolineGoal::realiseRequiredCapabilities()
+{
+    auto * built = std::get_if<SingleDerivedPath::Built>(&drvReq->raw());
+    auto * base = built ? std::get_if<SingleDerivedPath::Opaque>(&built->drvPath->raw()) : nullptr;
+    if (!base)
+        co_return true;
+
+    auto options = co_await runOnHelperThread([&] {
+        auto producer = [&] {
+            for (auto * drvStore : {&worker.evalStore, &worker.store})
+                if (drvStore->isValidPath(base->path))
+                    return drvStore->readDerivation(base->path);
+            throw Error("producer '%s' is not valid", worker.store.printStorePath(base->path));
+        }();
+        return derivation::optionsFromStructuredAttrs(
+            worker.store, producer.inputs, producer.env, get(producer.structuredAttrs));
+    });
+
+    Goals waitees;
+    for (auto & input : options.requiredCapabilities)
+        waitees.push_back(worker.makeGoal(DerivedPath::fromSingle(input)));
+    if (waitees.empty())
+        co_return true;
+
+    co_return co_await await(std::move(waitees)) == 0;
 }
 
 Goal::Co<DerivationTrampolineGoal::LoadedDerivation> DerivationTrampolineGoal::loadDerivation()

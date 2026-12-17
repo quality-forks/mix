@@ -813,6 +813,20 @@ std::optional<SettledResolution> LocalStore::querySettledResolution(const StoreP
     });
 }
 
+void LocalStore::registerCapability(const StorePath & path)
+{
+    auto declared = toRealPath(path) / "capability";
+    auto name = trim(readFile(declared));
+    if (name.empty() || name.starts_with('.')
+        || name.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789+-._")
+               != std::string::npos)
+        throw Error("'%s' does not name a capability", PathFmt(declared));
+
+    auto capabilities = config->stateDir.get() / "gcroots" / "capabilities";
+    createDirs(capabilities);
+    replaceSymlink(printStorePath(path), capabilities / name);
+}
+
 void LocalStore::registerSettledResolution(const StorePath & drvPath, const SettledResolution & resolution)
 {
     if (config->readOnly || !experimentalFeatureSettings.isEnabled(Xp::CaDerivations))

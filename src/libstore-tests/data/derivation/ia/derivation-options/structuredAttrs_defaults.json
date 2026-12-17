@@ -2,6 +2,7 @@
   "additionalSandboxProfile": "",
   "allowLocalNetworking": false,
   "allowSubstitutes": true,
+  "capability": false,
   "exportReferencesGraph": {},
   "impureEnvVars": [],
   "impureHostDeps": [],
@@ -11,6 +12,7 @@
   },
   "passAsFile": [],
   "preferLocalBuild": false,
+  "requiredCapabilities": [],
   "requiredSystemFeatures": [],
   "unsafeDiscardReferences": {}
 }

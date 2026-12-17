@@ -190,6 +190,26 @@ struct Options
      */
     bool allowSubstitutes = true;
 
+    /**
+     * env: __capability
+     *
+     * Each realisation of the output, built, substituted or already
+     * valid, roots it at `gcroots/capabilities/<name>`, where `<name>`
+     * is the content of its `capability` file. A capability names what
+     * a derivation needs without naming the store path that provides it.
+     */
+    bool capability = false;
+
+    /**
+     * env: __requiredCapabilities
+     *
+     * Outputs of `__capability` derivations that the derivations this
+     * one produces need. They are realised before a produced derivation
+     * is built, even when this derivation's output is reused, so their
+     * capability roots exist when the produced builds look them up.
+     */
+    std::set<Input> requiredCapabilities;
+
     bool operator==(const Options &) const = default;
 
     /**

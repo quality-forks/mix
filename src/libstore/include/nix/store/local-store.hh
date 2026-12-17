@@ -389,6 +389,12 @@ public:
     void registerSettledResolution(const StorePath & drvPath, const SettledResolution & resolution);
 
     /**
+     * Root `path` at `gcroots/capabilities/<name>`, `<name>` read from
+     * its `capability` file, replacing what had that capability before.
+     */
+    void registerCapability(const StorePath & path);
+
+    /**
      * Called by `collectGarbage` to trace in reverse.
      *
      * Using this rather than `queryReferrers` directly allows us to

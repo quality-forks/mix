@@ -2,6 +2,7 @@
   "additionalSandboxProfile": "sandcastle",
   "allowLocalNetworking": true,
   "allowSubstitutes": false,
+  "capability": false,
   "exportReferencesGraph": {
     "refs1": [
       "p0hax2lzvjpfc2gwkk62xdglz0fcqfzn-foo"
@@ -66,6 +67,7 @@
   },
   "passAsFile": [],
   "preferLocalBuild": true,
+  "requiredCapabilities": [],
   "requiredSystemFeatures": [
     "rainbow",
     "uid-range"

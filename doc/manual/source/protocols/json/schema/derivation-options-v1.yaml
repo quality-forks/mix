@@ -24,6 +24,8 @@ required:
   - impureEnvVars
   - allowLocalNetworking
   - requiredSystemFeatures
+  - capability
+  - requiredCapabilities
   - preferLocalBuild
   - allowSubstitutes
 properties:
@@ -126,6 +128,20 @@ properties:
       List of system features required to build this derivation (e.g., "kvm", "nixos-test").
     items:
       type: string
+
+  capability:
+    type: boolean
+    title: Capability
+    description: |
+      Whether each realisation of the output is rooted at `gcroots/capabilities/<name>`, where `<name>` is the content of its `capability` file.
+
+  requiredCapabilities:
+    type: array
+    title: Required Capabilities
+    description: |
+      Outputs of capability derivations that the derivations this one produces need, realised before a produced derivation builds.
+    items:
+      "$ref": "deriving-path-v1.yaml"
 
   preferLocalBuild:
     type: boolean

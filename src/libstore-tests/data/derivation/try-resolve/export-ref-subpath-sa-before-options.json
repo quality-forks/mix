@@ -2,6 +2,7 @@
   "additionalSandboxProfile": "",
   "allowLocalNetworking": false,
   "allowSubstitutes": true,
+  "capability": false,
   "exportReferencesGraph": {
     "refs": [
       {
@@ -18,6 +19,7 @@
   },
   "passAsFile": [],
   "preferLocalBuild": false,
+  "requiredCapabilities": [],
   "requiredSystemFeatures": [],
   "unsafeDiscardReferences": {}
 }

@@ -44,8 +44,16 @@ DerivationGoal::DerivationGoal(
     worker.updateProgress();
 }
 
-Goal::Co<BuildResult>
-DerivationGoal::init(std::map<StorePath, SingleDerivedPath::Built> inputOrigins)
+Goal::Co<BuildResult> DerivationGoal::init(std::map<StorePath, SingleDerivedPath::Built> inputOrigins)
+{
+    auto result = co_await haveDerivation(std::move(inputOrigins));
+    if (auto * built = result.tryGetSuccess(); built && capability)
+        if (auto * localStore = dynamic_cast<LocalStore *>(&worker.store))
+            localStore->registerCapability(built->builtOutputs.at(wantedOutput).outPath);
+    co_return result;
+}
+
+Goal::Co<BuildResult> DerivationGoal::haveDerivation(std::map<StorePath, SingleDerivedPath::Built> inputOrigins)
 {
     trace("have derivation");
 
@@ -67,6 +75,7 @@ DerivationGoal::init(std::map<StorePath, SingleDerivedPath::Built> inputOrigins)
             throw;
         }
     }();
+    capability = drvOptions.capability;
 
     if (!type(*drv).hasKnownOutputPaths())
         experimentalFeatureSettings.require(Xp::CaDerivations);
