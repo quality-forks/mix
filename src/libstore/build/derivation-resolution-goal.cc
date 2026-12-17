@@ -1,5 +1,6 @@
 #include "nix/store/build/derivation-resolution-goal.hh"
 #include "nix/store/build/derived-output-goal.hh"
+#include "nix/store/build/helper-threads.hh"
 #include "nix/store/build/worker.hh"
 #include "nix/util/util.hh"
 #include "nix/store/derivation/resolution.hh"
@@ -31,30 +32,43 @@ using ResolutionInputGoals = std::map<SingleDerivedPath::Built, std::shared_ptr<
  * Resolve `drv` with the output paths of its inputs, as found by
  * `inputGoals`.
  */
-static std::unique_ptr<std::pair<StorePath, BasicDerivation>> resolveWithInputGoals(
+static Goal::Co<std::unique_ptr<std::pair<StorePath, BasicDerivation>>> resolveWithInputGoals(
     Worker & worker, const StorePath & drvPath, const Derivation & drv, const ResolutionInputGoals & inputGoals)
 {
     experimentalFeatureSettings.require(Xp::CaDerivations);
 
+    std::map<SingleDerivedPath::Built, StorePath> inputPaths;
+    for (auto & [input, goal] : inputGoals)
+        if (goal->outputPath)
+            inputPaths.insert_or_assign(input, *goal->outputPath);
+
     /* We are be able to resolve this derivation based on the
        now-known results of dependencies. If so, we become a
-       stub goal aliasing that resolved derivation goal. */
+       stub goal aliasing that resolved derivation goal.
 
-    auto attempt = tryResolve(
-        drv,
-        worker.store,
-        [&](ref<const SingleDerivedPath> inputDrv, const std::string & outputName) -> std::optional<StorePath> {
-            auto mGoal = get(inputGoals, SingleDerivedPath::Built{inputDrv, outputName});
-            if (!mGoal)
-                return std::nullopt;
-            return (*mGoal)->outputPath;
-        });
+       Resolving rewrites the derivation's structured attrs and hashes
+       the result, which for a unit derivation held the goal thread for a
+       fifth of a units build. */
+    auto resolved = co_await runOnHelperThread([&] {
+        auto attempt = tryResolve(
+            drv,
+            worker.store,
+            [&](ref<const SingleDerivedPath> inputDrv, const std::string & outputName) -> std::optional<StorePath> {
+                auto path = get(inputPaths, SingleDerivedPath::Built{inputDrv, outputName});
+                if (!path)
+                    return std::nullopt;
+                return *path;
+            });
 
-    /* Every input goal succeeded (see `init`), and a `DerivedOutputGoal`
-       that succeeds always knows its output path. */
-    assert(attempt);
+        /* Every input goal succeeded (see `init`), and a `DerivedOutputGoal`
+           that succeeds always knows its output path. */
+        assert(attempt);
 
-    auto pathResolved = computeStorePath(worker.store, unresolve(*attempt));
+        auto path = computeStorePath(worker.store, unresolve(*attempt));
+        return std::make_unique<std::pair<StorePath, BasicDerivation>>(std::move(path), std::move(*attempt));
+    });
+
+    auto & pathResolved = resolved->first;
 
     Activity act(
         *logger,
@@ -68,7 +82,7 @@ static std::unique_ptr<std::pair<StorePath, BasicDerivation>> resolveWithInputGo
             worker.store.printStorePath(pathResolved),
         }));
 
-    return std::make_unique<std::pair<StorePath, BasicDerivation>>(std::move(pathResolved), std::move(*attempt));
+    co_return resolved;
 }
 
 Goal::Co<BuildResult> DerivationResolutionGoal::init(ref<const Derivation> drvRef, BuildMode buildMode)
@@ -107,7 +121,7 @@ Goal::Co<BuildResult> DerivationResolutionGoal::init(ref<const Derivation> drvRe
         if (goal->outputPath)
             inputOrigins.insert_or_assign(*goal->outputPath, input);
 
-    resolvedDrv = resolveWithInputGoals(worker, drvPath, drv, inputGoals);
+    resolvedDrv = co_await resolveWithInputGoals(worker, drvPath, drv, inputGoals);
     co_return BuildResult{.inner = BuildResult::Success{.status = BuildResult::Success::AlreadyValid}};
 }
 

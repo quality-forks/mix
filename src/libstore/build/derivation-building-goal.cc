@@ -14,6 +14,7 @@
 #include "nix/util/processes.hh"
 #include "nix/util/environment-variables.hh"
 #include "nix/util/config-global.hh"
+#include "nix/store/build/helper-threads.hh"
 #include "nix/store/build/worker.hh"
 #include "nix/util/util.hh"
 #include "nix/util/compression.hh"
@@ -492,9 +493,16 @@ Goal::Co<size_t> DerivationBuildingGoal::realiseInputs()
         copyClosure(worker.evalStore, worker.store, inputSrcs);
     }
 
-    for (auto & i : drv->inputs) {
-        if (worker.store.isValidPath(i))
-            continue;
+    /* Each validity check is a database lookup, which would hold up every other goal. */
+    auto missing = co_await runOnHelperThread([&] {
+        StorePathSet invalid;
+        for (auto & i : drv->inputs)
+            if (!worker.store.isValidPath(i))
+                invalid.insert(i);
+        return invalid;
+    });
+
+    for (auto & i : missing) {
         if (!worker.settings.useSubstitutes)
             throw Error(
                 "dependency '%s' of '%s' does not exist, and substitution is disabled",
@@ -525,8 +533,13 @@ Goal::Co<DerivationBuildingGoal::Result> DerivationBuildingGoal::tryToBuild(Buil
 
     /* Determine the full set of input paths. */
 
-    StorePathSet inputPaths;
-    worker.store.computeFSClosure(drv->inputs, inputPaths);
+    /* Each path in the closure is a database lookup, which would hold up
+       every other goal. */
+    auto inputPaths = co_await runOnHelperThread([&] {
+        StorePathSet closure;
+        worker.store.computeFSClosure(drv->inputs, closure);
+        return closure;
+    });
 
     debug("added input paths %s", concatMapStringsSep(", ", inputPaths, [&](auto & p) {
               return "'" + worker.store.printStorePath(p) + "'";
@@ -1277,13 +1290,18 @@ Goal::Co<DerivationBuildingGoal::LocalBuildOutcome> DerivationBuildingGoal::buil
 
     SingleDrvOutputs builtOutputs;
     try {
-        /* Compute the FS closure of the outputs and register them as
-           being valid. With builder-rpc-v0 the builder already submitted
-           the outputs, so check those instead. */
-        builtOutputs = drvOptions.getRequiredSystemFeatures(*drv).count(std::string{drvFeatureBuilderRpcV0})
-                           ? builder->checkSubmittedOutputs(localBuildCap.localStore)
-                           : builder->registerOutputs(localBuildCap.localStore);
-        builder->cleanupBuild(true);
+        /* Registering reads each output several times and cleanup deletes
+           the build directory. */
+        bool submitted = drvOptions.getRequiredSystemFeatures(*drv).count(std::string{drvFeatureBuilderRpcV0});
+        builtOutputs = co_await runOnHelperThread([&] {
+            /* Compute the FS closure of the outputs and register them as
+               being valid. With builder-rpc-v0 the builder already submitted
+               the outputs, so check those instead. */
+            auto outputs = submitted ? builder->checkSubmittedOutputs(localBuildCap.localStore)
+                                     : builder->registerOutputs(localBuildCap.localStore);
+            builder->cleanupBuild(true);
+            return outputs;
+        });
     } catch (BuilderFailureError & e) {
         builder.reset();
         outputLocks.unlock();

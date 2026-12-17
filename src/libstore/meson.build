@@ -271,6 +271,7 @@ sources = files(
   'build/build-trace-entry-substitution-goal.cc',
   'build/entry-points.cc',
   'build/goal.cc',
+  'build/helper-threads.cc',
   'build/store-object-substitution-goal.cc',
   'build/worker.cc',
   'builtins/buildenv.cc',

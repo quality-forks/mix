@@ -1,4 +1,5 @@
 #include "nix/store/build/derivation-trampoline-goal.hh"
+#include "nix/store/build/helper-threads.hh"
 #include "nix/store/build/worker.hh"
 #include "nix/store/derivations.hh"
 
@@ -64,8 +65,11 @@ Goal::Co<DerivationTrampolineGoal::LoadedDerivation> DerivationTrampolineGoal::l
     /* The first thing to do is to make sure that the derivation
        exists.  If it doesn't, it may be built from another derivation,
        or merely substituted. We can make goal to get it and not worry
-       about which method it takes to get the derivation. */
-    if (auto optDrvPath = [this]() -> std::optional<StorePath> {
+       about which method it takes to get the derivation.
+
+       Resolving a produced derivation walks its producer's inputs through
+       the store database, which would hold up every other goal. */
+    if (auto optDrvPath = co_await runOnHelperThread([this]() -> std::optional<StorePath> {
             if (buildMode != bmNormal)
                 return std::nullopt;
 
@@ -85,7 +89,7 @@ Goal::Co<DerivationTrampolineGoal::LoadedDerivation> DerivationTrampolineGoal::l
             worker.evalStore.addTempRoot(drvPath);
             auto cond = worker.evalStore.isValidPath(drvPath) || worker.store.isValidPath(drvPath);
             return cond ? std::optional{drvPath} : std::nullopt;
-        }()) {
+        })) {
         trace(
             fmt("already have drv '%s' for '%s', can go straight to building",
                 worker.store.printStorePath(*optDrvPath),
@@ -105,7 +109,7 @@ Goal::Co<DerivationTrampolineGoal::LoadedDerivation> DerivationTrampolineGoal::l
         }};
     }
 
-    StorePath drvPath = resolveDerivedPath(worker.store, *drvReq);
+    StorePath drvPath = co_await runOnHelperThread([this] { return resolveDerivedPath(worker.store, *drvReq); });
 
     /* `drvPath' should already be a root, but let's be on the safe
        side: if the user forgot to make it a root, we wouldn't want
