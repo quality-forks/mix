@@ -10,6 +10,7 @@
 
 #ifndef _WIN32
 #  include "unix/current-process-private.hh"
+#  include "unix/signals-private.hh"
 #else
 #  define WIN32_LEAN_AND_MEAN
 #  include "nix/util/os-string.hh"
@@ -84,6 +85,18 @@ void restoreProcessContext(bool restoreMounts)
     }
 #endif
 }
+
+#ifndef _WIN32
+InheritedProcessContext getInheritedProcessContext()
+{
+    InheritedProcessContext context;
+    if (unix::savedStackSize)
+        context.stackSize = unix::savedStackSize;
+    if (unix::savedSignalMaskIsSet)
+        context.signalMask = unix::savedSignalMask;
+    return context;
+}
+#endif
 
 //////////////////////////////////////////////////////////////////////
 

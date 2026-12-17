@@ -26,9 +26,16 @@ struct DarwinDerivationBuilder : UnixDerivationBuilderImpl
 
     void prepareSandbox() override;
 
-    void setUser() override;
+    std::string makeSandboxProfile();
 
-    void execBuilder(const Strings & args, const Strings & envStrs) override;
+    /**
+     * Spawns nix-sandbox-helper, which sets up the build user and the
+     * sandbox in its own process. A forked child of the multithreaded
+     * daemon may only make async-signal-safe calls, and mimalloc's heap
+     * in that child is corrupt when another thread was allocating at
+     * the fork (microsoft/mimalloc#1456).
+     */
+    void startChild(Descriptor builderOut) override;
 
     /**
      * Cleans up all System V IPC objects owned by the specified user.
