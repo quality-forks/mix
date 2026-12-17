@@ -28,6 +28,7 @@
 #include <chrono>
 #include <algorithm>
 #include <array>
+#include <ranges>
 
 #include <sys/types.h>
 #include <fcntl.h>
@@ -1229,7 +1230,32 @@ Goal::Co<DerivationBuildingGoal::LocalBuildOutcome> DerivationBuildingGoal::buil
                                 std::move(params));
         }
 
-        auto builderOutFd = builder->startBuild();
+        /* Preparing the sandbox walks the input closure and writes its
+           spec, and setting it up waits on the builder's namespaces and
+           mounts. This goal holds its build slot meanwhile, so max-jobs
+           still bounds the sandboxes being set up. */
+        AutoCloseFD builderOutFd;
+        try {
+            builderOutFd = co_await runOnHelperThread([&] {
+                auto fd = builder->startBuild();
+                if (fd)
+                    builder->awaitSetup(fd.get());
+                return fd;
+            });
+        } catch (BuildError &) {
+            throw;
+        } catch (Error & e) {
+            builder->killChild();
+            builder->cleanupBuild(false);
+            builder.reset();
+            outputLocks.unlock();
+            BuildError failure({.status = BuildResult::Failure::TransientFailure, .msg = e.info().msg});
+            for (auto & trace : std::views::reverse(e.info().traces))
+                failure.pushTrace(trace);
+            failure.addTrace({}, "while starting the sandbox of '%s'", worker.store.printStorePath(drvPath));
+            co_return failure;
+        }
+
         if (!builderOutFd) {
             if (!actLock)
                 actLock = std::make_unique<Activity>(

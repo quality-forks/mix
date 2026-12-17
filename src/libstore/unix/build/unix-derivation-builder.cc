@@ -403,11 +403,14 @@ AutoCloseFD UnixDerivationBuilderImpl::startBuild()
     /* Start a child process to build the derivation. */
     startChild(builderOut.get());
 
+    return builderOut;
+}
+
+void UnixDerivationBuilderImpl::awaitSetup(Descriptor builderOut)
+{
     pid.setSeparatePG(true);
 
-    processSandboxSetupMessages(builderOut.get());
-
-    return builderOut;
+    processSandboxSetupMessages(builderOut);
 }
 
 PathsInChroot UnixDerivationBuilderImpl::getPathsInSandbox()

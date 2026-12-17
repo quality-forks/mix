@@ -138,6 +138,9 @@ public:
     /* --- DerivationBuilder --- */
 
     AutoCloseFD startBuild() override;
+
+    void awaitSetup(Descriptor) override {}
+
     BuilderExit unprepareBuild() override;
 
     void cleanupBuild(bool force) override

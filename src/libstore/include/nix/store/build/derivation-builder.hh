@@ -210,6 +210,13 @@ public:
     virtual AutoCloseFD startBuild() = 0;
 
     /**
+     * Wait until the builder `startBuild` started has set up its sandbox,
+     * which takes long enough that this may run off the worker thread.
+     * `builderOut` is the descriptor `startBuild` returned.
+     */
+    virtual void awaitSetup(Descriptor builderOut) = 0;
+
+    /**
      * Tear down build environment after the builder exits (either on
      * its own or if it is killed).
      *

@@ -616,7 +616,6 @@ void ChrootLinuxDerivationBuilder::startChild(Descriptor builderOut)
 
     usingUserNamespace = userNamespacesSupported();
 
-    Pipe sendPid;
     sendPid.create();
 
     AutoCloseFD cgroupFd;
@@ -626,7 +625,7 @@ void ChrootLinuxDerivationBuilder::startChild(Descriptor builderOut)
             throw SysError("opening cgroup %s", PathFmt(*cgroup));
     }
 
-    Pid helper = startProcess([&]() {
+    helper = startProcess([&]() {
         sendPid.readSide.close();
 
         /* We need to open the slave early, before
@@ -664,7 +663,10 @@ void ChrootLinuxDerivationBuilder::startChild(Descriptor builderOut)
     });
 
     sendPid.writeSide.close();
+}
 
+void ChrootLinuxDerivationBuilder::awaitSetup(Descriptor builderOut)
+{
     if (auto status = helper.wait(); !statusOk(status)) {
         processSandboxSetupMessages(builderOut);
         // Only reached if the child process didn't send an exception.
@@ -750,6 +752,8 @@ void ChrootLinuxDerivationBuilder::startChild(Descriptor builderOut)
     /* Signal the builder that we've updated its user namespace. */
     writeFull(userNamespaceSync.writeSide.get(), "1\n");
     userNamespaceSyncDone = true;
+
+    UnixDerivationBuilderImpl::awaitSetup(builderOut);
 }
 
 void ChrootLinuxDerivationBuilder::enterChroot()

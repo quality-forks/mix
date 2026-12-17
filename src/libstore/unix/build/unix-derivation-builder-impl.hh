@@ -151,6 +151,8 @@ public:
 
     AutoCloseFD startBuild() override;
 
+    void awaitSetup(Descriptor builderOut) override;
+
     BuilderExit unprepareBuild() override;
 
     void cleanupBuild(bool force) override;
@@ -222,7 +224,8 @@ protected:
 
     /**
      * Called by prepareBuild() to start the child process for the
-     * build. Must set `pid`. The child must call runChild().
+     * build. Must set `pid`, or leave it to `awaitSetup`. The child must
+     * call runChild().
      *
      * @param builderOut The master side of the pseudoterminal that the
      * child is to write its output to; see `openSlave`.
