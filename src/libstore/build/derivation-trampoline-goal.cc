@@ -154,6 +154,23 @@ Goal::Co<DerivationTrampolineGoal::LoadedDerivation> DerivationTrampolineGoal::l
        things being garbage collected while we're busy. */
     worker.evalStore.addTempRoot(drvPath);
 
+    auto haveDrv = [&] { return worker.evalStore.isValidPath(drvPath) || worker.store.isValidPath(drvPath); };
+
+    /* Eviction drops a transient derivation unused for ten minutes, which
+       can land between obtaining it above and rooting it, so a built one is
+       obtained once more now that it is rooted. */
+    if (!haveDrv() && std::holds_alternative<SingleDerivedPath::Built>(drvReq->raw())) {
+        if (co_await await(Goals{worker.makeGoal(DerivedPath::fromSingle(*drvReq))}) == 0) {
+            drvPath = co_await runOnHelperThread([this] { return resolveDerivedPath(worker.store, *drvReq); });
+            worker.evalStore.addTempRoot(drvPath);
+        }
+        if (!haveDrv())
+            throw BuildResult::Failure{{
+                .status = BuildResult::Failure::DependencyFailed,
+                .msg = HintFmt("failed to obtain derivation of '%s'", drvReq->to_string(worker.store)),
+            }};
+    }
+
     /* Get the derivation. It is probably in the eval store, but it might be in the main store:
 
          - Resolved derivation are resolved against main store realisations, and so must be stored there.
