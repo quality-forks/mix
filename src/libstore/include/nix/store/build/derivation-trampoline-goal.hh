@@ -114,6 +114,7 @@ private:
     using LoadedDerivation = std::pair<StorePath, Derivation>;
     Co<LoadedDerivation> loadDerivation();
     Co<BuildResult> haveToLoadFromStore();
+    Co<std::optional<BuildResult>> substituteFromBuildTrace();
     Co<bool> realiseRequiredCapabilities();
     Co<BuildResult> haveDerivation(StorePath drvPath, Derivation drv);
 

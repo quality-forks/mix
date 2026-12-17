@@ -66,6 +66,19 @@ Goal::Co<BuildResult> BuildTraceTrampolineGoal::init()
         }};
     };
 
+    /* A build that drops its produced derivations once they are built
+       keeps their build trace entries, and the derivations of a planned
+       build run to megabytes, so the local entry is looked up before the
+       derivation is read. The output is rooted before it is checked. */
+    if (experimentalFeatureSettings.isEnabled(Xp::CaDerivations))
+        if (auto real = worker.store.queryRealisation(id2)) {
+            worker.store.addTempRoot(real->outPath);
+            if (worker.store.isValidPath(real->outPath)) {
+                outputInfo = std::move(real);
+                co_return BuildResult{.inner = BuildResult::Success{.status = BuildResult::Success::AlreadyValid}};
+            }
+        }
+
     std::optional<Derivation> drvOpt;
     if (worker.evalStore.isValidPath(id2.drvPath))
         drvOpt = worker.evalStore.readDerivation(id2.drvPath);

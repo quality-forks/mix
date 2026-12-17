@@ -1,5 +1,7 @@
 #include "nix/store/build/derivation-trampoline-goal.hh"
+#include "nix/store/build/build-trace-trampoline-goal.hh"
 #include "nix/store/build/helper-threads.hh"
+#include "nix/store/build/store-object-substitution-goal.hh"
 #include "nix/store/build/worker.hh"
 #include "nix/store/derivations.hh"
 #include "nix/store/derivation/options.hh"
@@ -53,6 +55,9 @@ DerivationTrampolineGoal::~DerivationTrampolineGoal() {}
 
 Goal::Co<BuildResult> DerivationTrampolineGoal::haveToLoadFromStore()
 {
+    if (auto substituted = co_await substituteFromBuildTrace())
+        co_return std::move(*substituted);
+
     auto [drvPath, drv] = co_await loadDerivation();
 
     if (!co_await realiseRequiredCapabilities())
@@ -62,6 +67,53 @@ Goal::Co<BuildResult> DerivationTrampolineGoal::haveToLoadFromStore()
             drvReq->to_string(worker.store));
 
     co_return co_await haveDerivation(std::move(drvPath), std::move(drv));
+}
+
+/* Obtaining a dynamic derivation makes it valid along with every path it
+   references, which for a planned build are all its tools and objects, so
+   outputs found in the build trace are substituted without it. */
+Goal::Co<std::optional<BuildResult>> DerivationTrampolineGoal::substituteFromBuildTrace()
+{
+    auto * outputNames = std::get_if<OutputsSpec::Names>(&wantedOutputs.raw);
+    if (buildMode != bmNormal || !outputNames || !std::holds_alternative<SingleDerivedPath::Built>(drvReq->raw())
+        || !experimentalFeatureSettings.isEnabled(Xp::CaDerivations))
+        co_return std::nullopt;
+
+    std::map<std::string, std::shared_ptr<BuildTraceTrampolineGoal>> lookups;
+    Goals waitees;
+    for (auto & output : *outputNames) {
+        auto lookup = worker.makeBuildTraceTrampolineGoal(SingleDerivedPath::Built{drvReq, output});
+        waitees.push_back(upcast_goal(lookup));
+        lookups.insert_or_assign(output, std::move(lookup));
+    }
+
+    if (co_await await(std::move(waitees)) != 0)
+        co_return std::nullopt;
+
+    Goals substitutions;
+    for (auto & [_, lookup] : lookups) {
+        /* Rooted before the check, since transient eviction deletes an
+           unrooted output between it and a dependent's build. */
+        worker.store.addTempRoot(lookup->outputInfo->outPath);
+        if (!worker.store.isValidPath(lookup->outputInfo->outPath))
+            substitutions.push_back(upcast_goal(worker.makeStoreObjectSubstitutionGoal(lookup->outputInfo->outPath)));
+    }
+
+    bool substituted = !substitutions.empty();
+    if (co_await await(std::move(substitutions)) != 0)
+        co_return std::nullopt;
+
+    SingleDrvOutputs outputs;
+    for (auto & [output, lookup] : lookups)
+        outputs.insert_or_assign(output, *lookup->outputInfo);
+
+    co_return BuildResult{
+        .inner =
+            BuildResult::Success{
+                .status = substituted ? BuildResult::Success::Substituted : BuildResult::Success::AlreadyValid,
+                .builtOutputs = std::move(outputs),
+            },
+    };
 }
 
 /* A produced derivation that is already valid is built without its
