@@ -191,21 +191,22 @@ Goal::Co<BuildResult> DerivationGoal::haveDerivation(std::map<StorePath, SingleD
 
         /* An impure input builds anew each time, so a resolution through
            one never settles. */
-        auto * localStore = dynamic_cast<LocalStore *>(&worker.store);
-        if (localStore && co_await runOnHelperThread([&] {
-                return std::ranges::all_of(drv->inputs, [&](const SingleDerivedPath & input) {
-                    auto * built = std::get_if<SingleDerivedPath::Built>(&input.raw());
-                    if (!built)
-                        return true;
-                    auto * inputDrvPath = std::get_if<SingleDerivedPath::Opaque>(&built->drvPath->raw());
-                    if (!inputDrvPath)
-                        return false;
-                    for (auto * drvStore : {&worker.evalStore, &worker.store})
-                        if (drvStore->isValidPath(inputDrvPath->path))
-                            return !type(drvStore->readDerivation(inputDrvPath->path)).isImpure();
+        bool settles = co_await runOnHelperThread([&] {
+            return std::ranges::all_of(drv->inputs, [&](const SingleDerivedPath & input) {
+                auto * built = std::get_if<SingleDerivedPath::Built>(&input.raw());
+                if (!built)
+                    return true;
+                auto * inputDrvPath = std::get_if<SingleDerivedPath::Opaque>(&built->drvPath->raw());
+                if (!inputDrvPath)
                     return false;
-                });
-            })) {
+                for (auto * drvStore : {&worker.evalStore, &worker.store})
+                    if (drvStore->isValidPath(inputDrvPath->path))
+                        return !type(drvStore->readDerivation(inputDrvPath->path)).isImpure();
+                return false;
+            });
+        });
+
+        if (auto * localStore = dynamic_cast<LocalStore *>(&worker.store); localStore && settles) {
             SettledResolution settled{pathResolved, {}};
             for (auto & [outputName, _] : drvResolved.outputs)
                 settled.outputs.push_back(outputName);
@@ -235,6 +236,14 @@ Goal::Co<BuildResult> DerivationGoal::haveDerivation(std::map<StorePath, SingleD
                        its built outputs (see `success`). */
                     auto * realisation = get(success.builtOutputs, wantedOutput);
                     assert(realisation);
+
+                    /* A derived entry lets a client that evaluated this derivation
+                       skip resolving its inputs. It is recorded only here, where
+                       those inputs were realised into this store. */
+                    DrvOutput unresolvedId{drvPath, wantedOutput};
+                    if (settles && experimentalFeatureSettings.isEnabled(Xp::CaDerivations)
+                        && !worker.store.queryRealisation(unresolvedId))
+                        worker.store.registerDrvOutput(Realisation{*realisation, unresolvedId}, NoCheckSigs);
 
                     auto status = success.status;
                     if (status == BuildResult::Success::AlreadyValid)

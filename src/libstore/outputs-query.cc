@@ -283,6 +283,21 @@ static std::optional<StorePath> deepQueryPartialDerivationOutputImpl(
 
     auto valid = [&](const StorePath & path) { return evalStore.isValidPath(path) || store.isValidPath(path); };
 
+    /* A build trace entry outlives a derivation evicted once built, and
+       names its output without it. The derived entry keeps the first
+       resolution's output, so a later one that settled differently wins
+       once that output is gone. */
+    if (experimentalFeatureSettings.isEnabled(Xp::CaDerivations) && !valid(drvPath)) {
+        auto derived = queryRealisation({drvPath, outputName});
+        if (derived && valid(derived->outPath))
+            return derived->outPath;
+        if (auto * localStore = caches.store ? dynamic_cast<LocalStore *>(&store) : nullptr)
+            if (auto kept = localStore->querySettledResolution(drvPath))
+                if (auto realisation = queryRealisation({kept->path, outputName}))
+                    return realisation->outPath;
+        return derived ? std::optional{derived->outPath} : std::nullopt;
+    }
+
     auto staticResult = evalStore.queryStaticPartialDerivationOutput(drvPath, outputName);
     if (staticResult || !experimentalFeatureSettings.isEnabled(Xp::CaDerivations))
         return staticResult;
