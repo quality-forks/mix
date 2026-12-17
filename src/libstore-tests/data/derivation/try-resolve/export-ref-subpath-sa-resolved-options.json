@@ -18,5 +18,6 @@
   "preferLocalBuild": false,
   "requiredCapabilities": [],
   "requiredSystemFeatures": [],
+  "transient": false,
   "unsafeDiscardReferences": {}
 }

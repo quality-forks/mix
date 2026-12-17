@@ -28,6 +28,7 @@ required:
   - requiredCapabilities
   - preferLocalBuild
   - allowSubstitutes
+  - transient
 properties:
   outputChecks:
     type: object
@@ -154,6 +155,12 @@ properties:
     title: Allow Substitutes
     description: |
       Whether substituting from other stores should be allowed for this derivation's outputs.
+
+  transient:
+    type: boolean
+    title: Transient
+    description: |
+      Whether what the derivation makes, its outputs and what it adds to the store while building, is a cache the store evicts under `transient-store-size` rather than keeps for its roots.
 
 additionalProperties: false
 

@@ -56,6 +56,9 @@ Worker::~Worker()
        goals that refer to this worker should be gone. */
     topGoals.clear();
 
+    if (auto localStore = dynamic_cast<LocalStore *>(&store))
+        localStore->joinTransientEviction();
+
     assert(expectedSubstitutions == 0);
     assert(expectedDownloadSize == 0);
     assert(expectedNarSize == 0);
@@ -256,6 +259,7 @@ void Worker::run(const Goals & _topGoals)
             asio::steady_timer timer(co_await asio::this_coro::executor);
             while (true) {
                 localStore->autoGC(false);
+                localStore->startTransientEviction();
                 timer.expires_after(std::chrono::seconds(10));
                 co_await timer.async_wait(asio::use_awaitable);
             }

@@ -123,6 +123,10 @@ struct LocalStore::State::Stmts
     SQLiteStmt QueryDerivationOutputs;
     SQLiteStmt QueryRealisedOutput;
     SQLiteStmt RegisterSettledResolution;
+    SQLiteStmt MarkTransient;
+    SQLiteStmt TouchTransient;
+    SQLiteStmt QueryTransientPaths;
+    SQLiteStmt ForgetBuildTracesOf;
     SQLiteStmt QuerySettledResolution;
     SQLiteStmt ClearSettledResolutions;
     SQLiteStmt QueryPathFromHashPart;
@@ -136,6 +140,8 @@ struct LocalStore::Reader
     SQLiteStmt QueryReferences;
     SQLiteStmt QueryDerivationOutputs;
     SQLiteStmt QueryRealisedOutput;
+    SQLiteStmt QueryTransientSize;
+    SQLiteStmt QueryEvictableTransient;
 };
 
 LocalStore::LocalStore(ref<const Config> config)
@@ -168,6 +174,17 @@ LocalStore::LocalStore(ref<const Config> config)
         if (experimentalFeatureSettings.isEnabled(Xp::CaDerivations))
             reader->QueryRealisedOutput.create(
                 reader->db, "select id, outputPath, signatures from BuildTraceV3 where drvPath = ? and outputName = ?;");
+        if (!this->config->readOnly) {
+            reader->QueryTransientSize.create(
+                reader->db, "select coalesce(sum(v.narSize), 0) from Transient t join ValidPaths v on v.id = t.path;");
+            reader->QueryEvictableTransient.create(
+                reader->db,
+                R"(
+                    select v.path, coalesce(v.narSize, 0), t.lastUsed from Transient t join ValidPaths v on v.id = t.path
+                        where not exists (select 1 from Refs r where r.reference = t.path and r.referrer != t.path)
+                        order by t.lastUsed;
+                )");
+        }
         return reader;
     }))
 {
@@ -457,7 +474,26 @@ LocalStore::LocalStore(ref<const Config> config)
             state->stmts->QuerySettledResolution.create(
                 state->db, "select resolvedPath, outputs from SettledResolutions where drvPath = ?;");
             state->stmts->ClearSettledResolutions.create(state->db, "delete from SettledResolutions;");
+            state->stmts->ForgetBuildTracesOf.create(
+                state->db, "delete from BuildTraceV3 where outputPath in (select value from json_each(?1));");
         }
+    }
+    if (!config->readOnly) {
+        state->stmts->MarkTransient.create(
+            state->db,
+            R"(
+                insert into Transient (path, lastUsed)
+                    select id, ?2 from ValidPaths where path in (select value from json_each(?1))
+                    on conflict (path) do update set lastUsed = excluded.lastUsed;
+            )");
+        state->stmts->TouchTransient.create(
+            state->db,
+            R"(
+                update Transient set lastUsed = ?2
+                    where path in (select id from ValidPaths where path in (select value from json_each(?1)));
+            )");
+        state->stmts->QueryTransientPaths.create(
+            state->db, "select v.path from Transient t join ValidPaths v on v.id = t.path;");
     }
 }
 
@@ -509,6 +545,8 @@ LocalStore::~LocalStore()
         if (state->gcThread.joinable())
             state->gcThread.join();
     }
+
+    joinTransientEviction();
 
     try {
         auto fdTempRoots(_fdTempRoots.lock());
@@ -703,9 +741,17 @@ bool LocalStore::upgradeDBSchema(State & state, bool dryRun)
         maybeUpgrade(
             "20261022-settled-resolutions",
             "create table if not exists SettledResolutions (drvPath text primary key not null, resolvedPath text not null, outputs text not null)");
+        maybeUpgrade(
+            "20261102-build-trace-output-index",
+            "create index if not exists IndexBuildTraceV3Output on BuildTraceV3(outputPath)");
     }
 
     maybeUpgrade("20260309-drop-redundant-indexreferrer", "drop index if exists IndexReferrer");
+
+    maybeUpgrade(
+        "20261102-transient",
+        "create table if not exists Transient (path integer primary key not null references ValidPaths(id) on delete cascade, lastUsed integer not null);\n"
+        "create index if not exists IndexTransientLastUsed on Transient(lastUsed)");
 
     return ret;
 }
@@ -825,6 +871,111 @@ void LocalStore::registerCapability(const StorePath & path)
     auto capabilities = config->stateDir.get() / "gcroots" / "capabilities";
     createDirs(capabilities);
     replaceSymlink(printStorePath(path), capabilities / name);
+}
+
+static std::string pathsJson(const Store & store, const StorePathSet & paths)
+{
+    auto json = nlohmann::json::array();
+    for (auto & path : paths)
+        json.push_back(store.printStorePath(path));
+    return json.dump();
+}
+
+void LocalStore::markTransient(const StorePathSet & paths)
+{
+    if (config->readOnly || paths.empty())
+        return;
+    retrySQLite<void>([&]() {
+        auto state(_state->lock());
+        state->stmts->MarkTransient.use().apply(pathsJson(*this, paths)).apply(time(nullptr)).exec();
+    });
+}
+
+void LocalStore::touchTransient(const StorePathSet & paths)
+{
+    if (config->readOnly || paths.empty())
+        return;
+
+    /* Eviction orders by the use only roughly, and a unit's inputs are
+       thousands of paths its siblings just touched, so writing each use
+       took a sixth of the goal thread during a units build. */
+    constexpr time_t interval = 60;
+    auto now = time(nullptr);
+    StorePathSet stale;
+    {
+        auto state(_state->lock());
+        auto & touches = state->transientTouches;
+        if (touches.size() > (1 << 20))
+            boost::unordered::erase_if(touches, [&](auto & touch) { return now - touch.second >= interval; });
+        for (auto & path : paths) {
+            auto [touch, fresh] = touches.try_emplace(path, now);
+            if (!fresh && now - touch->second < interval)
+                continue;
+            touch->second = now;
+            stale.insert(path);
+        }
+    }
+    if (stale.empty())
+        return;
+
+    retrySQLite<void>([&]() {
+        auto state(_state->lock());
+        state->stmts->TouchTransient.use().apply(pathsJson(*this, stale)).apply(now).exec();
+    });
+}
+
+StorePathSet LocalStore::queryTransientPaths()
+{
+    if (config->readOnly)
+        return {};
+    return retrySQLite<StorePathSet>([&]() {
+        auto state(_state->lock());
+        StorePathSet paths;
+        auto query(state->stmts->QueryTransientPaths.use());
+        while (query.next())
+            paths.insert(parseStorePath(query.getStr(0)));
+        return paths;
+    });
+}
+
+uint64_t LocalStore::queryTransientSize()
+{
+    if (config->readOnly)
+        return 0;
+    return retrySQLite<uint64_t>([&]() {
+        auto reader(readers->get());
+        auto query(reader->QueryTransientSize.use());
+        query.next();
+        return static_cast<uint64_t>(query.getInt(0));
+    });
+}
+
+std::vector<LocalStore::EvictableTransient> LocalStore::queryEvictableTransient()
+{
+    if (config->readOnly)
+        return {};
+    return retrySQLite<std::vector<EvictableTransient>>([&]() {
+        auto reader(readers->get());
+        std::vector<EvictableTransient> evictable;
+        auto query(reader->QueryEvictableTransient.use());
+        while (query.next())
+            evictable.push_back({
+                .path = parseStorePath(query.getStr(0)),
+                .narSize = static_cast<uint64_t>(query.getInt(1)),
+                .lastUsed = static_cast<time_t>(query.getInt(2)),
+            });
+        return evictable;
+    });
+}
+
+void LocalStore::forgetBuildTracesOf(const StorePathSet & outputs)
+{
+    if (config->readOnly || outputs.empty() || !experimentalFeatureSettings.isEnabled(Xp::CaDerivations))
+        return;
+    retrySQLite<void>([&]() {
+        auto state(_state->lock());
+        state->stmts->ForgetBuildTracesOf.use().apply(pathsJson(*this, outputs)).exec();
+    });
 }
 
 void LocalStore::registerSettledResolution(const StorePath & drvPath, const SettledResolution & resolution)

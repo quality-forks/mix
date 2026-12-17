@@ -60,6 +60,11 @@ private:
 
     std::unique_ptr<MaintainCount<uint64_t>> mcRunningBuilds;
 
+    /**
+     * Whether the derivation sets `__transient`, once its options are read.
+     */
+    bool transient = false;
+
     struct LocalBuildCapability
     {
         LocalStore & localStore;

@@ -83,6 +83,14 @@ public:
     virtual std::pair<std::filesystem::path, Descriptor> buildDir() = 0;
 
     /**
+     * Whether the paths the builder adds to the store are transient.
+     */
+    virtual bool transient()
+    {
+        return false;
+    }
+
+    /**
      * Add 'path' to the set of paths that may be referenced by the
      * outputs, and make it appear in the sandbox.
      */

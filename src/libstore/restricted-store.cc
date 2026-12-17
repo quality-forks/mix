@@ -276,6 +276,8 @@ void RestrictedStore::addToStore(
         batched->insert(info.path);
         return;
     }
+    if (goal.transient())
+        next->markTransient({info.path});
     goal.addDependency(info.path);
 }
 
@@ -289,6 +291,8 @@ void RestrictedStore::addInOneTransaction(const std::function<void()> & add)
     next->addInOneTransaction(add);
     auto paths = std::move(*batched);
     batched.reset();
+    if (goal.transient())
+        next->markTransient(paths);
     for (auto & path : paths)
         goal.addDependency(path);
 }
@@ -303,6 +307,8 @@ StorePath RestrictedStore::addToStoreFromDump(
     RepairFlag repair)
 {
     auto path = next->addToStoreFromDump(dump, name, dumpMethod, hashMethod, hashAlgo, references, repair);
+    if (goal.transient())
+        next->markTransient({path});
     goal.addDependency(path);
     return path;
 }
@@ -433,6 +439,8 @@ ref<const ValidPathInfo> RestrictedStore::addToStoreScanning(
 {
     auto path = next->addToStoreFromDump(
         dump, name, dumpMethod, hashMethod, hashAlgo, queryAllValidPaths(), RepairFlag::NoRepair, true);
+    if (goal.transient())
+        next->markTransient({path});
     goal.addDependency(path);
     return queryPathInfo(path);
 }

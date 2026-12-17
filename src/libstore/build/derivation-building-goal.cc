@@ -365,6 +365,14 @@ Goal::Co<BuildResult> DerivationBuildingGoal::init()
         },
         result);
 
+    if (auto * localStore = dynamic_cast<LocalStore *>(&worker.store); localStore && transient)
+        if (auto * success = std::get_if<BuildResult::Success>(&result)) {
+            StorePathSet outputs;
+            for (auto & [_, output] : success->builtOutputs)
+                outputs.insert(output.outPath);
+            localStore->markTransient(outputs);
+        }
+
     worker.updateProgress();
 
     /* Keep the statistics of the build (e.g. its start time and CPU time) that were recorded in `timings`. */
@@ -582,6 +590,10 @@ Goal::Co<DerivationBuildingGoal::Result> DerivationBuildingGoal::tryToBuild(Buil
             throw;
         }
     }();
+    transient = drvOptions.transient;
+
+    if (auto * localStore = dynamic_cast<LocalStore *>(&worker.store))
+        localStore->touchTransient(inputPaths);
 
     std::map<std::string, InitialOutput> initialOutputs;
 
