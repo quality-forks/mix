@@ -1294,7 +1294,10 @@ Goal::Co<DerivationBuildingGoal::LocalBuildOutcome> DerivationBuildingGoal::buil
 
     trace("build done");
 
-    auto [status, diskFull] = builder->unprepareBuild();
+    /* Reaping waits for the builder to exit, destroys its cgroup,
+       compresses its log and joins its recursive-nix connections, which
+       can wait on the store's locks. */
+    auto [status, diskFull] = co_await runOnHelperThread([&] { return builder->unprepareBuild(); });
 
     /* The child is gone now, so nothing more can come out of it. */
     builderOut.close();
