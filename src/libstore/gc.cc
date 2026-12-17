@@ -11,6 +11,7 @@
 #include "nix/util/serialise.hh"
 #include "nix/util/util.hh"
 #include "nix/util/file-system.hh"
+#include "nix/util/processes.hh"
 #include "nix/store/posix-fs-canonicalise.hh"
 #include "nix/util/system-error.hh"
 #include "nix/util/logging.hh"
@@ -1038,6 +1039,25 @@ void LocalStore::collectGarbage(const GCOptions & options, GCResults & results)
 
         printInfo("note: hard linking is currently saving %s", renderSize(unsharedSize - actualSize - overhead));
     }
+
+#ifdef __linux__
+    if ((shouldDelete || evicting) && !results.paths.empty())
+        if (auto & helper = config->getLocalSettings().veneerHelper.get())
+            try {
+                runProgram(
+                    *helper,
+                    false,
+                    {"veneer",
+                     "evict",
+                     "--cache",
+                     config->getLocalSettings().veneerCacheDir.get().native(),
+                     "--size",
+                     std::to_string(config->getLocalSettings().veneerCacheSize.get()),
+                     config->realStoreDir.get().native()});
+            } catch (Error & e) {
+                warn("evicting the veneers of deleted manifests: %s", e.msg());
+            }
+#endif
 
     /* While we're at it, vacuum the database. */
     // if (options.action == GCOptions::gcDeleteDead) vacuumDB();

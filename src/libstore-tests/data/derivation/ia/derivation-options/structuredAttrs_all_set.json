@@ -11,6 +11,7 @@
       "vj2i49jm2868j2fmqvxm70vlzmzvgv14-bar.drv"
     ]
   },
+  "hiddenInputs": [],
   "impureEnvVars": [
     "UNICORN"
   ],
@@ -73,5 +74,7 @@
     "uid-range"
   ],
   "transient": false,
-  "unsafeDiscardReferences": {}
+  "unsafeDiscardReferences": {},
+  "veneers": [],
+  "writableVeneers": {}
 }

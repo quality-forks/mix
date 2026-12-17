@@ -24,6 +24,7 @@
 #include "sandbox-helper.hh"
 
 #include <algorithm>
+#include <ranges>
 #include <string_view>
 #include <cassert>
 #include <cstdint>
@@ -38,9 +39,12 @@
 #include <sched.h>
 #include <sys/param.h>
 #include <sys/mount.h>
+#include <sys/vfs.h>
+#include <linux/magic.h>
 #include <sys/syscall.h>
 #include <sys/prctl.h>
 #include <sys/resource.h>
+#include <sys/file.h>
 #include <grp.h>
 
 #if HAVE_SECCOMP
@@ -108,6 +112,40 @@ static int mount_setattr(int dirfd, const char * path, unsigned int flags, struc
 #  ifndef MOUNT_ATTR_NOSUID
 #    define MOUNT_ATTR_NOSUID 0x00000002
 #  endif
+
+#endif
+
+#ifndef MOUNT_ATTR_IDMAP
+#  define MOUNT_ATTR_IDMAP 0x00100000
+#endif
+
+#if !HAVE_FSMOUNT
+
+#  define FSOPEN_CLOEXEC 0x00000001
+#  define FSCONFIG_SET_STRING 1
+#  define FSCONFIG_CMD_CREATE 6
+#  define FSMOUNT_CLOEXEC 0x00000001
+
+#  ifndef MOUNT_ATTR_RDONLY
+#    define MOUNT_ATTR_RDONLY 0x00000001
+#    define MOUNT_ATTR_NOSUID 0x00000002
+#    define MOUNT_ATTR_NODEV 0x00000004
+#  endif
+
+static int fsopen(const char * fsName, unsigned int flags)
+{
+    return ::syscall(__NR_fsopen, fsName, flags);
+}
+
+static int fsconfig(int fd, unsigned int cmd, const char * key, const void * value, int aux)
+{
+    return ::syscall(__NR_fsconfig, fd, cmd, key, value, aux);
+}
+
+static int fsmount(int fd, unsigned int flags, unsigned int attrFlags)
+{
+    return ::syscall(__NR_fsmount, fd, flags, attrFlags);
+}
 
 #endif
 
@@ -517,6 +555,27 @@ enum HelperFd : Descriptor {
     userNamespaceFd = 4,
     sendPidFd = 5,
     cgroupDirFd = 6,
+    /**
+     * The overlay of the first veneer, followed by those of the others.
+     */
+    veneerFd = 7,
+};
+
+struct SandboxVeneer
+{
+    std::filesystem::path target;
+    bool writable;
+};
+
+/**
+ * The build user's ids outside the sandbox, which a writable veneer shows its
+ * files as owned by.
+ */
+struct SandboxIds
+{
+    uid_t uid;
+    gid_t gid;
+    uid_t count;
 };
 
 struct SandboxBuiltin
@@ -548,6 +607,11 @@ struct SandboxSpec
     bool mountSys;
     std::string shmSize;
     bool lockEtc;
+    /**
+     * Where each veneer is mounted, its overlay at `veneerFd` plus its index.
+     */
+    std::vector<SandboxVeneer> veneers;
+    SandboxIds hostIds;
     bool allowNewPrivileges;
     bool filterSyscalls;
     std::string platform;
@@ -562,6 +626,10 @@ struct SandboxSpec
 
 nlohmann::json toJson(const SandboxSpec & spec)
 {
+    auto veneers = nlohmann::json::array();
+    for (auto & veneer : spec.veneers)
+        veneers.push_back({{"target", veneer.target.native()}, {"writable", veneer.writable}});
+
     auto pathsInChroot = nlohmann::json::array();
     for (auto & [target, path] : spec.pathsInChroot)
         pathsInChroot.push_back(
@@ -581,6 +649,8 @@ nlohmann::json toJson(const SandboxSpec & spec)
         {"mountSys", spec.mountSys},
         {"shmSize", spec.shmSize},
         {"lockEtc", spec.lockEtc},
+        {"veneers", veneers},
+        {"hostIds", {{"uid", spec.hostIds.uid}, {"gid", spec.hostIds.gid}, {"count", spec.hostIds.count}}},
         {"allowNewPrivileges", spec.allowNewPrivileges},
         {"filterSyscalls", spec.filterSyscalls},
         {"platform", spec.platform},
@@ -615,6 +685,10 @@ nlohmann::json toJson(const SandboxSpec & spec)
 
 SandboxSpec sandboxSpecFromJson(const nlohmann::json & json)
 {
+    std::vector<SandboxVeneer> veneers;
+    for (auto & veneer : json.at("veneers"))
+        veneers.push_back({.target = veneer.at("target").get<std::string>(), .writable = veneer.at("writable")});
+
     PathsInChroot pathsInChroot;
     for (auto & path : json.at("pathsInChroot"))
         pathsInChroot.emplace(
@@ -655,6 +729,12 @@ SandboxSpec sandboxSpecFromJson(const nlohmann::json & json)
         .mountSys = json.at("mountSys"),
         .shmSize = json.at("shmSize"),
         .lockEtc = json.at("lockEtc"),
+        .veneers = std::move(veneers),
+        .hostIds{
+            .uid = json.at("hostIds").at("uid"),
+            .gid = json.at("hostIds").at("gid"),
+            .count = json.at("hostIds").at("count"),
+        },
         .allowNewPrivileges = json.at("allowNewPrivileges"),
         .filterSyscalls = json.at("filterSyscalls"),
         .platform = json.at("platform"),
@@ -743,6 +823,223 @@ void ChrootLinuxDerivationBuilder::prepareSandbox()
         chownToBuilder(*cgroup / "cgroup.threads");
         // chownToBuilder(*cgroup / "cgroup.subtree_control");
     }
+
+    for (auto & manifest : drvOptions.veneers) {
+        veneers.push_back(mountVeneer(manifest, store->printStorePath(manifest), false));
+        createDirs(chrootRootDir / veneers.back().target.relative_path());
+    }
+    for (auto & [dir, manifest] : drvOptions.writableVeneers) {
+        veneers.push_back(mountVeneer(manifest, tmpDirInSandbox() / dir, true));
+        createDirs(tmpDir / dir);
+    }
+}
+
+/**
+ * What `veneer-helper veneer build` printed: the metadata trees of a veneer's
+ * layers, top first, or the manifests of the layers it needs references for.
+ */
+struct BuiltVeneer
+{
+    bool built;
+    std::vector<std::filesystem::path> lines;
+};
+
+static BuiltVeneer
+buildVeneer(const std::filesystem::path & helper, const OsStrings & args, const std::optional<std::string> & references)
+{
+    AutoCloseFD input = memfd_create("nix-veneer-references", MFD_CLOEXEC);
+    AutoCloseFD errors = memfd_create("nix-veneer-errors", MFD_CLOEXEC);
+    if (!input || !errors)
+        throw SysError("creating the input of the veneer helper");
+    if (references) {
+        writeFull(input.get(), *references);
+        if (lseek(input.get(), 0, SEEK_SET) == -1)
+            throw SysError("rewinding the input of the veneer helper");
+    }
+
+    Pipe output;
+    output.create();
+    std::array fds{
+        FdRedirection{input.get(), FdRedirection::stdInput},
+        FdRedirection{output.writeSide.get(), FdRedirection::stdOut},
+        FdRedirection{errors.get(), FdRedirection::stdError},
+    };
+    auto pid = spawnProgram({.program = helper, .lookupPath = false, .args = args}, fds);
+    output.writeSide.close();
+    auto printed = drainFD(output.readSide.get());
+    auto status = pid.wait();
+
+    bool lacking = !references && WIFEXITED(status) && WEXITSTATUS(status) == 2;
+    if (lseek(errors.get(), 0, SEEK_SET) == -1)
+        throw SysError("rewinding the errors of the veneer helper");
+    auto said = chomp(drainFD(errors.get()));
+    if (!lacking && !statusOk(status))
+        throw Error("%s %s: %s", PathFmt(helper), statusToString(status), said);
+    if (!said.empty())
+        warn("%s", said);
+
+    BuiltVeneer result{.built = !lacking};
+    for (auto & line : tokenizeString<Strings>(printed, "\n"))
+        result.lines.emplace_back(line);
+    return result;
+}
+
+/**
+ * Mounts a tmpfs of its own on the veneer cache, with an inode for each 1152
+ * bytes of `size`, since NixOS's /run allows 819,200 inodes and llvm22's
+ * source veneer alone takes 185k.
+ */
+static void mountVeneerCache(
+    const std::filesystem::path & helper,
+    const std::filesystem::path & cache,
+    uint64_t size,
+    const std::filesystem::path & realStoreDir)
+{
+    auto mounted = [&] {
+        struct statfs fs;
+        return statfs(cache.c_str(), &fs) == 0 && fs.f_type == TMPFS_MAGIC
+               && nix::stat(cache).st_dev != nix::stat(cache.parent_path()).st_dev;
+    };
+    if (pathExists(cache) && mounted())
+        return;
+
+    createDirs(cache);
+    auto lockPath = cache.native() + ".lock";
+    AutoCloseFD lock = open(lockPath.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0600);
+    if (!lock || flock(lock.get(), LOCK_EX) == -1)
+        throw SysError("locking %s", PathFmt(lockPath));
+    if (mounted())
+        return;
+
+    try {
+        runProgram(helper, false, {"veneer", "evict", "--cache", cache.native(), "--size", "0", realStoreDir.native()});
+    } catch (Error & e) {
+        warn("evicting the veneers beneath the veneer cache: %s", e.msg());
+    }
+
+    auto options = fmt("mode=0700,size=%d,nr_inodes=%d", size, size / 1152 + 1024);
+    if (mount("tmpfs", cache.c_str(), "tmpfs", MS_NOSUID | MS_NODEV, options.c_str()) == -1)
+        throw SysError("mounting a tmpfs on the veneer cache %s", PathFmt(cache));
+}
+
+ChrootLinuxDerivationBuilder::Veneer ChrootLinuxDerivationBuilder::mountVeneer(
+    const StorePath & manifest, const std::filesystem::path & target, bool writable)
+{
+    auto & localSettings = store->getLocalSettings();
+    auto & helper = localSettings.veneerHelper.get();
+    if (!helper)
+        throw Error("'%s' mounts veneers, but 'veneer-helper' is not set", store->printStorePath(drvPath));
+    if (getuid() != 0)
+        throw Error("'%s' mounts veneers, which only Nix running as root can", store->printStorePath(drvPath));
+    mountVeneerCache(
+        *helper, localSettings.veneerCacheDir.get(), localSettings.veneerCacheSize.get(), store->getRealStoreDir());
+
+    OsStrings args{
+        "veneer",
+        "build",
+        "--cache",
+        localSettings.veneerCacheDir.get().native(),
+        "--store-dir",
+        store->storeDir,
+        "--size",
+        std::to_string(localSettings.veneerCacheSize.get()),
+        "--spill",
+        (topTmpDir / "veneer-trees" / std::to_string(veneers.size())).native(),
+        store->toRealPath(manifest).native(),
+    };
+
+    /* Only a veneer the cache lacks needs the manifest's references, which
+       for a source veneer are a store path for every file. */
+    std::optional<std::string> references;
+    auto build = [&] {
+        auto tried = buildVeneer(*helper, args, references);
+        if (tried.built)
+            return tried.lines;
+        /* A layer's files take bytes from what it or a base below it refers
+           to, all of which the top manifest's closure holds. */
+        StorePathSet referenced;
+        for (auto & layer : tried.lines)
+            for (auto & reference : store->queryReferences(StorePath(layer.filename().string())))
+                referenced.insert(reference);
+        references.emplace();
+        for (auto & reference : referenced)
+            *references += store->printStorePath(reference) + "\n";
+        args.insert(std::prev(args.end()), "--references");
+        return buildVeneer(*helper, args, references).lines;
+    };
+
+    /* Eviction may remove a veneer between the helper printing its path and
+       the lock on it, after which the path names nothing. */
+    Veneer veneer{.target = target, .writable = writable};
+    try {
+        std::vector<std::filesystem::path> trees;
+        auto lockAll = [&] {
+            veneer.locks.clear();
+            for (auto & tree : trees) {
+                AutoCloseFD lock = open(tree.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+                if (!lock) {
+                    if (errno != ENOENT)
+                        throw SysError("opening the veneer %s", PathFmt(tree));
+                    return false;
+                }
+                if (flock(lock.get(), LOCK_SH) == -1)
+                    throw SysError("locking the veneer %s", PathFmt(tree));
+                struct stat st;
+                if (stat(tree.c_str(), &st) == -1 || st.st_ino != nix::fstat(lock.get()).st_ino)
+                    return false;
+                veneer.locks.push_back(std::move(lock));
+            }
+            return true;
+        };
+        for (int attempt = 0;; ++attempt) {
+            if (attempt == 3)
+                throw Error("the veneer was evicted while it was being mounted");
+            trees = build();
+            if (lockAll())
+                break;
+        }
+
+        std::vector<std::pair<const char *, std::string>> options;
+        for (auto & tree : trees)
+            options.emplace_back("lowerdir+", tree.native());
+        options.emplace_back("datadir+", store->getRealStoreDir().native());
+        options.emplace_back("metacopy", "on");
+        if (writable) {
+            auto changes = topTmpDir / "veneers" / std::to_string(veneers.size());
+            createDirs(changes / "upper");
+            createDirs(changes / "work");
+            options.emplace_back("upperdir", (changes / "upper").native());
+            options.emplace_back("workdir", (changes / "work").native());
+        }
+
+        AutoCloseFD fs = fsopen("overlay", FSOPEN_CLOEXEC);
+        if (!fs)
+            throw SysError("opening an overlay");
+        for (auto & [key, value] : options)
+            if (fsconfig(fs.get(), FSCONFIG_SET_STRING, key, value.c_str(), 0) == -1)
+                throw SysError("setting '%s' of the overlay", key);
+        if (fsconfig(fs.get(), FSCONFIG_CMD_CREATE, nullptr, nullptr, 0) == -1)
+            throw SysError("creating the overlay");
+        veneer.mount = fsmount(
+            fs.get(), FSMOUNT_CLOEXEC, (writable ? 0 : MOUNT_ATTR_RDONLY) | MOUNT_ATTR_NOSUID | MOUNT_ATTR_NODEV);
+        if (!veneer.mount)
+            throw SysError("mounting the overlay");
+    } catch (Error & e) {
+        e.addTrace({}, "while mounting the veneer of '%s'", store->printStorePath(manifest));
+        throw;
+    }
+    return veneer;
+}
+
+std::optional<std::pair<std::filesystem::path, Descriptor>>
+ChrootLinuxDerivationBuilder::inVeneer(const std::filesystem::path & file)
+{
+    for (auto & veneer : veneers) {
+        auto relative = file.lexically_relative(veneer.target);
+        if (!relative.empty() && *relative.begin() != "..")
+            return std::pair{relative, veneer.mount.get()};
+    }
+    return std::nullopt;
 }
 
 void ChrootLinuxDerivationBuilder::startChild(Descriptor builderOut)
@@ -812,6 +1109,14 @@ void ChrootLinuxDerivationBuilder::startChild(Descriptor builderOut)
         .mountSys = buildUser && buildUser->getUIDCount() != 1,
         .shmSize = localSettings.sandboxShmSize,
         .lockEtc = !drvOptions.useUidRange(drv),
+        .veneers = veneers
+                   | std::views::transform([](auto & veneer) { return SandboxVeneer{veneer.target, veneer.writable}; })
+                   | std::ranges::to<std::vector>(),
+        .hostIds{
+            .uid = buildUser ? buildUser->getUID() : getuid(),
+            .gid = buildUser ? buildUser->getGID() : getgid(),
+            .count = buildUser ? buildUser->getUIDCount() : 1,
+        },
         .allowNewPrivileges = localSettings.allowNewPrivileges,
         .filterSyscalls = localSettings.filterSyscalls,
         .platform = drv.platform,
@@ -867,6 +1172,8 @@ void ChrootLinuxDerivationBuilder::startChild(Descriptor builderOut)
     };
     if (cgroupFd)
         fds.push_back({cgroupFd.get(), cgroupDirFd});
+    for (auto [index, veneer] : std::views::enumerate(veneers))
+        fds.push_back({veneer.mount.get(), veneerFd + Descriptor(index)});
 
     helper = spawnProgram(
         {
@@ -1132,6 +1439,19 @@ static void enterSandbox(SandboxSpec & spec)
         }
     }
 
+    for (auto [index, veneer] : std::views::enumerate(spec.veneers)) {
+        AutoCloseFD mount = veneerFd + Descriptor(index);
+        AutoCloseFD mountPoint = ::openat(
+            chrootRootDirFd.get(),
+            veneer.target.relative_path().c_str(),
+            O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+        if (!mountPoint)
+            throw SysError("opening the mount point of the veneer %s", PathFmt(veneer.target));
+        if (::move_mount(mount.get(), "", mountPoint.get(), "", MOVE_MOUNT_F_EMPTY_PATH | MOVE_MOUNT_T_EMPTY_PATH)
+            == -1)
+            throw SysError("mounting the veneer %s", PathFmt(veneer.target));
+    }
+
     /* Bind a new instance of procfs on /proc. */
     createDirs(chrootRootDir / "proc");
     if (mount("none", (chrootRootDir / "proc").c_str(), "proc", 0, 0) == -1)
@@ -1283,6 +1603,57 @@ static void enterSandbox(SandboxSpec & spec)
     }
 }
 
+/**
+ * Shows the files of each writable veneer as owned by the build user, since
+ * the metadata trees are root's. Only the initial user namespace may change
+ * the overlay made there, so this runs before the clone.
+ */
+static void idmapWritableVeneers(const SandboxSpec & spec)
+{
+    if (std::ranges::none_of(spec.veneers, &SandboxVeneer::writable))
+        return;
+
+    Pipe entered, done;
+    entered.create();
+    done.create();
+    Pid child = startProcess([&] {
+        done.writeSide.close();
+        if (unshare(CLONE_NEWUSER) == -1)
+            _exit(1);
+        writeFull(entered.writeSide.get(), "1");
+        entered.writeSide.close();
+        char c;
+        while (::read(done.readSide.get(), &c, 1) == -1 && errno == EINTR)
+            ;
+        _exit(0);
+    });
+    entered.writeSide.close();
+    done.readSide.close();
+    if (drainFD(entered.readSide.get()) != "1")
+        throw Error("creating the user namespace of the writable veneers");
+
+    auto proc = procPath / std::to_string(static_cast<pid_t>(child));
+    writeFile(proc / "uid_map", fmt("0 %d %d", spec.hostIds.uid, spec.hostIds.count));
+    writeFile(proc / "gid_map", fmt("0 %d %d", spec.hostIds.gid, spec.hostIds.count));
+    AutoCloseFD userNamespace = open((proc / "ns" / "user").c_str(), O_RDONLY | O_CLOEXEC);
+    if (!userNamespace)
+        throw SysError("opening the user namespace of the writable veneers");
+    done.writeSide.close();
+    child.wait();
+
+    struct
+    {
+        uint64_t attrSet, attrClear, propagation, userNamespace;
+    } attributes{.attrSet = MOUNT_ATTR_IDMAP, .userNamespace = uint64_t(userNamespace.get())};
+
+    for (auto [index, veneer] : std::views::enumerate(spec.veneers))
+        if (veneer.writable
+            && ::syscall(
+                   __NR_mount_setattr, veneerFd + Descriptor(index), "", AT_EMPTY_PATH, &attributes, sizeof(attributes))
+                   == -1)
+            throw SysError("mapping the owner of the veneer %s", PathFmt(veneer.target));
+}
+
 void sandboxHelperMain()
 {
     logger = makeSimpleLogger().release();
@@ -1315,6 +1686,8 @@ void sandboxHelperMain()
                     "setgroups failed. Set the require-drop-supplementary-groups option to false to skip this step.");
         }
 
+        idmapWritableVeneers(spec);
+
         ProcessOptions options;
         if (spec.cgroup)
             options.cgroupFd = cgroupDirFd;
@@ -1337,19 +1710,23 @@ void sandboxHelperMain()
 BuilderExit ChrootLinuxDerivationBuilder::unprepareBuild()
 {
     /* Closing the last reference to the sandbox's mount namespace unmounts every bind mount in it
-       before close() returns, a cost per input path that would otherwise stall every other goal. */
-    if (sandboxMountNamespace || sandboxUserNamespace)
+       before close() returns, a cost per input path that would otherwise stall every other goal.
+       The veneers outlive the recursive daemon, which opens build files through them. */
+    auto builderExit = UnixDerivationBuilderImpl::unprepareBuild();
+    if (sandboxMountNamespace || sandboxUserNamespace || !veneers.empty())
         std::thread([mountNamespace = std::move(sandboxMountNamespace),
-                     userNamespace = std::move(sandboxUserNamespace)]() mutable {
+                     userNamespace = std::move(sandboxUserNamespace),
+                     veneers = std::move(veneers)]() mutable {
             try {
                 mountNamespace.close();
                 userNamespace.close();
+                veneers.clear();
             } catch (...) {
                 ignoreExceptionInDestructor();
             }
         }).detach();
 
-    return UnixDerivationBuilderImpl::unprepareBuild();
+    return builderExit;
 }
 
 void ChrootLinuxDerivationBuilder::killSandbox(bool getStats)

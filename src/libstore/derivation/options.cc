@@ -160,6 +160,43 @@ Options<SingleDerivedPath> optionsFromStructuredAttrs(
             return pathS;
     };
 
+    std::set<SingleDerivedPath> veneers;
+    std::map<std::string, SingleDerivedPath, std::less<>> writableVeneers;
+    auto addVeneer = [&](const std::string & manifest, std::optional<std::string> dir) {
+        static std::regex regex("[A-Za-z_][A-Za-z0-9_.-]*");
+        if (!dir)
+            veneers.insert(parseSingleDerivedPath(manifest));
+        else if (!std::regex_match(*dir, regex))
+            throw Error("invalid directory name '%s' in '__veneers'", *dir);
+        else if (!writableVeneers.emplace(*dir, parseSingleDerivedPath(manifest)).second)
+            throw Error("two veneers in '__veneers' are writable at '%s'", *dir);
+    };
+
+    if (parsed) {
+        if (auto * e = get(parsed->structuredAttrs, "__veneers")) {
+            if (!e->is_array())
+                throw Error("'__veneers' in structured attrs is not a list");
+            for (auto & entry : *e)
+                if (entry.is_string())
+                    addVeneer(getString(entry), std::nullopt);
+                else if (entry.is_object()) {
+                    auto & object = getObject(entry);
+                    auto * writableAt = optionalValueAt(object, "writableAt");
+                    addVeneer(
+                        getString(valueAt(object, "veneer")),
+                        writableAt ? std::optional{getString(*writableAt)} : std::nullopt);
+                } else
+                    throw Error("an entry of '__veneers' is neither a string nor an attribute set");
+        }
+    } else if (auto * s = get(env, "__veneers"))
+        for (auto & token : tokenizeString<Strings>(*s)) {
+            auto equals = token.find('=');
+            if (equals != token.npos && !token.starts_with('/'))
+                addVeneer(token.substr(equals + 1), token.substr(0, equals));
+            else
+                addVeneer(token, std::nullopt);
+        }
+
     if (shouldWarn && parsed) {
         auto & structuredAttrs = parsed->structuredAttrs;
 
@@ -321,6 +358,15 @@ Options<SingleDerivedPath> optionsFromStructuredAttrs(
                 }
                 return ret;
             }(),
+        .hiddenInputs =
+            [&] {
+                std::set<SingleDerivedPath> ret;
+                for (auto & s : getStringSetAttr(env, parsed, "hiddenInputs").value_or(StringSet{}))
+                    ret.insert(parseSingleDerivedPath(s));
+                return ret;
+            }(),
+        .veneers = std::move(veneers),
+        .writableVeneers = std::move(writableVeneers),
         .additionalSandboxProfile =
             getStringAttr(env, parsed, "__sandboxProfile").value_or(defaults.additionalSandboxProfile),
         .noChroot = getBoolAttr(env, parsed, "__noChroot", defaults.noChroot),
@@ -507,6 +553,30 @@ std::optional<Options<StorePath>> tryResolve(
     if (!resolvedExportGraph)
         return std::nullopt;
 
+    std::set<StorePath> resolvedHiddenInputs;
+    for (const auto & input : drvOptions.hiddenInputs) {
+        auto resolvedPath = tryResolvePath(input);
+        if (!resolvedPath)
+            return std::nullopt;
+        resolvedHiddenInputs.insert(*resolvedPath);
+    }
+
+    std::set<StorePath> resolvedVeneers;
+    for (const auto & input : drvOptions.veneers) {
+        auto resolvedPath = tryResolvePath(input);
+        if (!resolvedPath)
+            return std::nullopt;
+        resolvedVeneers.insert(*resolvedPath);
+    }
+
+    std::map<std::string, StorePath, std::less<>> resolvedWritableVeneers;
+    for (const auto & [dir, input] : drvOptions.writableVeneers) {
+        auto resolvedPath = tryResolvePath(input);
+        if (!resolvedPath)
+            return std::nullopt;
+        resolvedWritableVeneers.emplace(dir, *resolvedPath);
+    }
+
     std::set<StorePath> resolvedRequiredCapabilities;
     for (const auto & input : drvOptions.requiredCapabilities) {
         auto resolvedPath = tryResolvePath(input);
@@ -521,6 +591,9 @@ std::optional<Options<StorePath>> tryResolve(
         .unsafeDiscardReferences = drvOptions.unsafeDiscardReferences,
         .passAsFile = drvOptions.passAsFile,
         .exportReferencesGraph = *resolvedExportGraph,
+        .hiddenInputs = std::move(resolvedHiddenInputs),
+        .veneers = std::move(resolvedVeneers),
+        .writableVeneers = std::move(resolvedWritableVeneers),
         .additionalSandboxProfile = drvOptions.additionalSandboxProfile,
         .noChroot = drvOptions.noChroot,
         .impureHostDeps = drvOptions.impureHostDeps,
@@ -569,6 +642,9 @@ static nix::DerivationOptions<Inputs> derivationOptionsFromJson(const nlohmann::
         .unsafeDiscardReferences = valueAt(json, "unsafeDiscardReferences"),
         .passAsFile = getStringSet(valueAt(json, "passAsFile")),
         .exportReferencesGraph = valueAt(json, "exportReferencesGraph"),
+        .hiddenInputs = valueAt(json, "hiddenInputs"),
+        .veneers = valueAt(json, "veneers"),
+        .writableVeneers = valueAt(json, "writableVeneers"),
 
         .additionalSandboxProfile = getString(valueAt(json, "additionalSandboxProfile")),
         .noChroot = getBoolean(valueAt(json, "noChroot")),
@@ -609,6 +685,9 @@ static void derivationOptionsToJson(nlohmann::json & json, const nix::Derivation
     json["unsafeDiscardReferences"] = o.unsafeDiscardReferences;
     json["passAsFile"] = o.passAsFile;
     json["exportReferencesGraph"] = o.exportReferencesGraph;
+    json["hiddenInputs"] = o.hiddenInputs;
+    json["veneers"] = o.veneers;
+    json["writableVeneers"] = o.writableVeneers;
 
     json["additionalSandboxProfile"] = o.additionalSandboxProfile;
     json["noChroot"] = o.noChroot;

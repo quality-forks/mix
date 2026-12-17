@@ -838,6 +838,11 @@ struct LocalBuildingStore : BuildingStore
         deletePath(realPath);
     }
 
+    StorePathSet queryReferences(const StorePath & path) override
+    {
+        return localStore.queryPathInfo(path)->references;
+    }
+
     ref<Store> makeRecursiveNixStore(RestrictionContext & ctx) override
     {
         return makeRestrictedStore(

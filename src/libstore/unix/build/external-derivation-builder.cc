@@ -65,10 +65,14 @@ struct ExternalDerivationBuilder : UnixDerivationBuilderImpl
         json.emplace("storeDir", store->storeDir);
         json.emplace("realStoreDir", store->getRealStoreDir().native());
         json.emplace("system", drv.platform);
+        StorePathSet manifests = drvOptions.veneers;
+        for (auto & [_, manifest] : drvOptions.writableVeneers)
+            manifests.insert(manifest);
         {
             auto l = nlohmann::json::array();
             for (auto & i : inputPaths)
-                l.push_back(store->printStorePath(i));
+                if (!manifests.contains(i))
+                    l.push_back(store->printStorePath(i));
             json.emplace("inputPaths", std::move(l));
         }
         {
@@ -76,6 +80,41 @@ struct ExternalDerivationBuilder : UnixDerivationBuilderImpl
             for (auto & i : scratchOutputs)
                 l.emplace(i.first, store->printStorePath(i.second));
             json.emplace("outputs", std::move(l));
+        }
+        /* The builder writes each veneer itself, from the manifest's
+           references listed in a file beside build.json. */
+        if (!manifests.empty()) {
+            createDir(topTmpDir / "veneers", 0755);
+            auto l = nlohmann::json::array();
+            auto add = [&](const StorePath & manifest, const std::filesystem::path & target, bool writable) {
+                auto references = topTmpDir / "veneers" / std::to_string(l.size());
+                /* The files of every layer below the manifest take bytes from
+                   what that layer refers to. */
+                auto & helper = store->getLocalSettings().veneerHelper.get();
+                if (!helper)
+                    throw Error("'%s' mounts veneers, but 'veneer-helper' is not set", store->printStorePath(drvPath));
+                StorePathSet referenced;
+                auto layers = runProgram(*helper, false, {"veneer", "layers", store->toRealPath(manifest).native()});
+                for (auto & layer : tokenizeString<Strings>(layers, "\n"))
+                    for (auto & reference :
+                         store->queryReferences(StorePath(std::filesystem::path(layer).filename().string())))
+                        referenced.insert(reference);
+                std::string listed;
+                for (auto & reference : referenced)
+                    listed += store->printStorePath(reference) + "\n";
+                writeFile(references, listed);
+                l.push_back({
+                    {"manifest", store->printStorePath(manifest)},
+                    {"target", target.native()},
+                    {"writable", writable},
+                    {"references", references.native()},
+                });
+            };
+            for (auto & manifest : drvOptions.veneers)
+                add(manifest, store->printStorePath(manifest), false);
+            for (auto & [dir, manifest] : drvOptions.writableVeneers)
+                add(manifest, tmpDirInSandbox() / dir, true);
+            json.emplace("veneers", std::move(l));
         }
 
         // TODO(cole-h): writing this to stdin is too much effort right now, if we want to revisit

@@ -1139,6 +1139,14 @@ std::unique_ptr<DerivationBuilder, DerivationBuilderDeleter> makeDerivationBuild
     if (!useSandbox && params.drvOptions.useUidRange(params.drv))
         throw Error("feature 'uid-range' is only supported in sandboxed builds");
 
+    bool mountsVeneers = !params.drvOptions.veneers.empty() || !params.drvOptions.writableVeneers.empty();
+#ifdef __linux__
+    if (!useSandbox && mountsVeneers)
+#else
+    if (mountsVeneers)
+#endif
+        throw Error("'__veneers' is only supported in sandboxed builds on Linux");
+
 #ifdef __APPLE__
     return DerivationBuilderUnique(new DarwinDerivationBuilder(store, miscMethods, std::move(params), useSandbox));
 #elif defined(__linux__)

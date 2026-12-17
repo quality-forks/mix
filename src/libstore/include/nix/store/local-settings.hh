@@ -482,6 +482,46 @@ public:
         )"};
 #endif
 
+    Setting<std::optional<AbsolutePath>> veneerHelper{
+        this,
+        std::nullopt,
+        "veneer-helper",
+        R"(
+            The program writing the metadata trees of the manifests a
+            derivation lists in [`__veneers`](@docroot@/language/advanced-attributes.md#adv-attr-veneers),
+            run as `veneer-helper veneer build` and `veneer-helper veneer evict`.
+            Without it such a derivation fails to build.
+        )"};
+
+#ifdef __linux__
+    Setting<AbsolutePath> veneerCacheDir{
+        this,
+        "/run/nix/veneers",
+        "veneer-cache-dir",
+        R"(
+            *Linux only*
+
+            Where [`veneer-helper`](#conf-veneer-helper) keeps the metadata trees
+            it writes. Nix mounts a tmpfs of its own there, sized by
+            [`veneer-cache-size`](#conf-veneer-cache-size), since a veneer holds an
+            inode for every path of its manifest.
+        )"};
+
+    Setting<uint64_t> veneerCacheSize{
+        this,
+        4ULL * 1024 * 1024 * 1024,
+        "veneer-cache-size",
+        R"(
+            *Linux only*
+
+            How many bytes of kernel memory the veneers in
+            [`veneer-cache-dir`](#conf-veneer-cache-dir) may take, about 1.1 KiB
+            for each path. Writing a veneer evicts the least recently used ones
+            no build mounts until they fit, and the garbage collector evicts
+            the veneers of the manifests it deletes.
+        )"};
+#endif
+
     Setting<std::optional<AbsolutePath>> buildDir{
         this,
         std::nullopt,
@@ -722,6 +762,9 @@ public:
             "version": 1
           }
           ```
+
+          A derivation with [`__veneers`](@docroot@/language/advanced-attributes.md#adv-attr-veneers) adds `veneers`, one object per veneer with `manifest`, `target`, the path in the sandbox the veneer is mounted on, `writable`, and `references`, a file in *topTmpDir* listing the store paths the manifest refers to, one per line.
+          The manifests are left out of `inputPaths`, and the helper mounts each veneer itself.
         )",
         {},   // aliases
         true, // document default

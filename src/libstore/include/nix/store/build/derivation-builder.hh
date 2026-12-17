@@ -102,6 +102,12 @@ struct DerivationBuilderParams
      */
     const StorePathSet & inputPaths;
 
+    /**
+     * The paths in `inputPaths` that are not made available inside
+     * the sandbox, see `DerivationOptions::hiddenInputs`.
+     */
+    StorePathSet hiddenInputPaths;
+
     const std::map<std::string, InitialOutput> initialOutputs;
 
     const BuildMode & buildMode;
@@ -308,6 +314,8 @@ struct BuildingStore : StoreDirConfig
     virtual std::filesystem::path getBuildDir() const = 0;
 
     virtual const LocalSettings & getLocalSettings() const = 0;
+
+    virtual StorePathSet queryReferences(const StorePath & path) = 0;
 
     /**
      * Make the store that recursive-Nix daemon connections talk to.

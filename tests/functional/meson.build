@@ -191,6 +191,7 @@ suites = [
       'toString-path.sh',
       'user-envs-migration.sh',
       'user-envs.sh',
+      'veneers.sh',
       'why-depends.sh',
     ],
     'workdir' : meson.current_source_dir(),

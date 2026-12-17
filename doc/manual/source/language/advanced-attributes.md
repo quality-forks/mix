@@ -19,6 +19,45 @@ Derivations can declare some infrequently used optional attributes.
     the references graph of `libfoo` is placed in the file
     `libfoo-graph` in the temporary build directory.
 
+  - [`hiddenInputs`]{#adv-attr-hiddenInputs}\
+    A list of store paths that are inputs of the derivation but are not made available inside the [sandbox](@docroot@/command-ref/conf-file.md#conf-sandbox).
+    Their closures are realised like any other input, copied to remote builders, and may be referenced by the outputs.
+    Store paths in their closures that another input outside those closures refers to, directly or indirectly, remain available.
+
+    This is useful when a builder only needs to name a large number of store paths, for example to write derivations that use them, since every store path made available inside the sandbox costs a bind mount on Linux.
+
+    ```nix
+    derivation {
+      ...
+      hiddenInputs = [ sources ];
+    };
+    ```
+
+    It is an error to list a store path that is not an input of the derivation.
+
+  - [`__veneers`]{#adv-attr-veneers}\
+    A list of manifests, store paths that are inputs of the derivation, each mounted inside the [sandbox](@docroot@/command-ref/conf-file.md#conf-sandbox) as a veneer.
+    The mount holds the paths the manifest lists, each file with the bytes of a store path the manifest refers to, and reaches no other store path.
+    Like [`hiddenInputs`](#adv-attr-hiddenInputs), a manifest and its closure are realised but not otherwise made available, and the build's input closure stops at the manifest, since a valid manifest keeps its references valid.
+
+    A manifest on its own is mounted read-only at its own store path.
+    An entry `{ veneer = manifest; writableAt = dir; }`, or `dir=manifest` without [`__structuredAttrs`](#adv-attr-structuredAttrs), is mounted writable on *dir* of the build's temporary directory.
+    Its files appear owned by the build user, and the changes stay outside the sandbox, leaving the shared veneer and the store untouched.
+    A build that would copy a tree to change it mounts the veneer where the copy went, so the paths it records stay the same.
+
+    The program in [`veneer-helper`](@docroot@/command-ref/conf-file.md#conf-veneer-helper) reads the manifest and writes the veneer's metadata to [`veneer-cache-dir`](@docroot@/command-ref/conf-file.md#conf-veneer-cache-dir), which an overlay mounts with the store as a data-only layer.
+    This needs a sandboxed build on Linux 6.8 or newer, with Nix running as root, or an [external builder](@docroot@/command-ref/conf-file.md#conf-external-builders) that mounts veneers.
+
+    ```nix
+    derivation {
+      ...
+      __structuredAttrs = true;
+      __veneers = [ headers { veneer = sources; writableAt = "source"; } ];
+    };
+    ```
+
+    It is an error to list a store path that is not an input of the derivation, or two veneers at one directory.
+
   - [`passAsFile`]{#adv-attr-passAsFile}\
     A list of names of attributes whose environment variables should be marked
     [*pass as file*](@docroot@/store/derivation/index.md#pass-as-file).

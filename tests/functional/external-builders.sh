@@ -48,3 +48,47 @@ nix build -L --file "$expr" --out-link "$TEST_ROOT/result" \
   --external-builders "[{\"systems\": [\"x68_46-xunil\"], \"args\": [\"bla\"], \"program\": \"$external_builder\"}]"
 
 [[ $(cat "$TEST_ROOT/result") = foobar ]]
+
+[[ -n ${_NIX_TEST_VENEER_HELPER-} ]] || skipTest "_NIX_TEST_VENEER_HELPER names no veneer helper"
+
+veneers_expr="$TEST_ROOT/veneers.nix"
+cat > "$veneers_expr" <<EOF
+with import ${config_nix};
+let
+  data = builtins.toFile "data" "hello";
+  manifest = builtins.toFile "listed.veneer" (builtins.toJSON {
+    paths.a.file = {
+      inherit data;
+      size = 5;
+    };
+  });
+in
+mkDerivation {
+  name = "external-veneers";
+  system = "x68_46-xunil";
+  __veneers = [ "source=\${manifest}" ];
+  buildCommand = "";
+}
+EOF
+
+veneers_builder="$TEST_ROOT/veneers-builder.sh"
+{
+  echo "#! $SHELL -e"
+  echo "PATH=${PATH@Q}"
+  cat <<'EOF'
+manifest=$(jq -r '.veneers[0].manifest' < "$1")
+[[ $manifest = */*-listed.veneer ]]
+[[ $(jq -r '.veneers[0].writable' < "$1") = true ]]
+[[ $(jq -r '.veneers[0].target' < "$1") = /build/source ]]
+[[ $(jq --arg manifest "$manifest" '.inputPaths | index($manifest)' < "$1") = null ]]
+[[ $(cat "$(jq -r '.veneers[0].references' < "$1")") = */*-data ]]
+printf "\2\n"
+printf foo > "$(jq -r .env.out < "$1")"
+EOF
+} > "$veneers_builder"
+chmod +x "$veneers_builder"
+
+nix build --file "$veneers_expr" --no-link \
+  --option veneer-helper "$_NIX_TEST_VENEER_HELPER" \
+  --extra-experimental-features external-builders \
+  --external-builders "[{\"systems\": [\"x68_46-xunil\"], \"args\": [], \"program\": \"$veneers_builder\"}]"

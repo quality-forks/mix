@@ -37,6 +37,23 @@ struct ChrootLinuxDerivationBuilder : ChrootDerivationBuilder, LinuxDerivationBu
      */
     std::optional<std::filesystem::path> cgroup;
 
+    std::optional<std::pair<std::filesystem::path, Descriptor>> inVeneer(const std::filesystem::path & file) override;
+
+    /**
+     * A veneer of `__veneers`, the overlay the builder moves onto
+     * `target`, and a shared lock on its metadata tree, which the veneer
+     * cache evicts only once no build holds it. The overlay closes first.
+     */
+    struct Veneer
+    {
+        std::filesystem::path target;
+        bool writable;
+        std::vector<AutoCloseFD> locks;
+        AutoCloseFD mount;
+    };
+
+    std::vector<Veneer> veneers;
+
     ChrootLinuxDerivationBuilder(
         std::shared_ptr<BuildingStore> store,
         std::shared_ptr<DerivationBuilderCallbacks> miscMethods,
@@ -56,6 +73,8 @@ struct ChrootLinuxDerivationBuilder : ChrootDerivationBuilder, LinuxDerivationBu
     void prepareUser() override;
 
     void prepareSandbox() override;
+
+    Veneer mountVeneer(const StorePath & manifest, const std::filesystem::path & target, bool writable);
 
     void startChild(Descriptor builderOut) override;
 

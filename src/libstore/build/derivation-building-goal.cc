@@ -564,13 +564,28 @@ Goal::Co<DerivationBuildingGoal::Result> DerivationBuildingGoal::tryToBuild(Buil
     /* Gather information necessary for computing the closure and/or
        running the build hook. */
 
+    auto drvOptions = [&] {
+        try {
+            return derivation::optionsFromStructuredAttrs(worker.store, drv->env, get(drv->structuredAttrs));
+        } catch (Error & e) {
+            e.addTrace({}, "while parsing derivation '%s'", worker.store.printStorePath(drvPath));
+            throw;
+        }
+    }();
+    transient = drvOptions.transient;
+
+    StorePathSet manifests = drvOptions.veneers;
+    for (auto & [_, manifest] : drvOptions.writableVeneers)
+        manifests.insert(manifest);
+
     /* Determine the full set of input paths. */
 
     /* Each path in the closure is a database lookup, which would hold up
-       every other goal. */
+       every other goal. A veneer manifest refers to every file of its veneer,
+       which a valid manifest keeps valid, so the closure stops at it. */
     auto inputPaths = co_await runOnHelperThread([&] {
         StorePathSet closure;
-        worker.store.computeFSClosure(drv->inputs, closure);
+        worker.store.computeFSClosureWithLeaves(drv->inputs, closure, manifests);
         return closure;
     });
 
@@ -581,16 +596,6 @@ Goal::Co<DerivationBuildingGoal::Result> DerivationBuildingGoal::tryToBuild(Buil
     /* Okay, try to build.  Note that here we don't wait for a build
        slot to become available, since we don't need one if there is a
        build hook. */
-
-    auto drvOptions = [&] {
-        try {
-            return derivation::optionsFromStructuredAttrs(worker.store, drv->env, get(drv->structuredAttrs));
-        } catch (Error & e) {
-            e.addTrace({}, "while parsing derivation '%s'", worker.store.printStorePath(drvPath));
-            throw;
-        }
-    }();
-    transient = drvOptions.transient;
 
     if (auto * localStore = dynamic_cast<LocalStore *>(&worker.store))
         localStore->touchTransient(inputPaths);
@@ -1225,6 +1230,49 @@ Goal::Co<DerivationBuildingGoal::LocalBuildOutcome> DerivationBuildingGoal::buil
                 defaultPathsInChroot.insert_or_assign(p, ChrootPath{.source = p});
             }
 
+            StorePathSet manifests = drvOptions.veneers;
+            for (auto & [_, manifest] : drvOptions.writableVeneers)
+                manifests.insert(manifest);
+            for (auto & i : manifests)
+                if (!drv->inputs.contains(i)) {
+                    outputLocks.unlock();
+                    co_return BuildError(
+                        BuildResult::Failure::InputRejected,
+                        "veneer '%s' is not an input of '%s'",
+                        worker.store.printStorePath(i),
+                        worker.store.printStorePath(drvPath));
+                }
+            StorePathSet hiddenInputPaths = manifests;
+            if (!drvOptions.hiddenInputs.empty()) {
+                for (auto & i : drvOptions.hiddenInputs)
+                    if (!drv->inputs.contains(i)) {
+                        outputLocks.unlock();
+                        co_return BuildError(
+                            BuildResult::Failure::InputRejected,
+                            "hidden input '%s' is not an input of '%s'",
+                            worker.store.printStorePath(i),
+                            worker.store.printStorePath(drvPath));
+                    }
+                /* Remote builders get the whole input closure as
+                   `inputs`, so the hidden closure is subtracted from
+                   the roots rather than just the hidden inputs. */
+                hiddenInputPaths = co_await runOnHelperThread([&] {
+                    StorePathSet hiddenClosure;
+                    worker.store.computeFSClosureWithLeaves(drvOptions.hiddenInputs, hiddenClosure, manifests);
+                    StorePathSet visibleInputs;
+                    for (auto & i : drv->inputs)
+                        if (!hiddenClosure.contains(i))
+                            visibleInputs.insert(i);
+                    StorePathSet visiblePaths;
+                    worker.store.computeFSClosureWithLeaves(visibleInputs, visiblePaths, manifests);
+                    StorePathSet paths = manifests;
+                    for (auto & i : hiddenClosure)
+                        if (!visiblePaths.contains(i))
+                            paths.insert(i);
+                    return paths;
+                });
+            }
+
             try {
                 desugaredEnv = DesugaredEnv::create(worker.store, *drv, drvOptions, inputPaths);
             } catch (BuildError & e) {
@@ -1239,6 +1287,7 @@ Goal::Co<DerivationBuildingGoal::LocalBuildOutcome> DerivationBuildingGoal::buil
                 .drv = *drv,
                 .drvOptions = drvOptions,
                 .inputPaths = inputPaths,
+                .hiddenInputPaths = std::move(hiddenInputPaths),
                 .initialOutputs = initialOutputs,
                 .buildMode = buildMode,
                 .defaultPathsInChroot = std::move(defaultPathsInChroot),

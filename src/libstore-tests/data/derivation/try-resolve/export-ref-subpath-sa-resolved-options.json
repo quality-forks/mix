@@ -8,6 +8,7 @@
       "f1w7hy3qg1w7hy3qg1w7hy3qg1w7hy3q-dep-out"
     ]
   },
+  "hiddenInputs": [],
   "impureEnvVars": [],
   "impureHostDeps": [],
   "noChroot": false,
@@ -19,5 +20,7 @@
   "requiredCapabilities": [],
   "requiredSystemFeatures": [],
   "transient": false,
-  "unsafeDiscardReferences": {}
+  "unsafeDiscardReferences": {},
+  "veneers": [],
+  "writableVeneers": {}
 }

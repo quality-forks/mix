@@ -4,6 +4,7 @@
   "allowSubstitutes": true,
   "capability": false,
   "exportReferencesGraph": {},
+  "hiddenInputs": [],
   "impureEnvVars": [],
   "impureHostDeps": [],
   "noChroot": false,
@@ -15,5 +16,7 @@
   "requiredCapabilities": [],
   "requiredSystemFeatures": [],
   "transient": false,
-  "unsafeDiscardReferences": {}
+  "unsafeDiscardReferences": {},
+  "veneers": [],
+  "writableVeneers": {}
 }

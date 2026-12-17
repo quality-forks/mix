@@ -142,6 +142,36 @@ struct Options
     std::map<std::string, std::set<Input>, std::less<>> exportReferencesGraph;
 
     /**
+     * env: hiddenInputs
+     *
+     * Inputs that are realised and may be referenced by the outputs,
+     * but are not made available inside the sandbox, along with
+     * their closures. Store paths also reachable from an input
+     * outside those closures stay available.
+     */
+    std::set<Input> hiddenInputs;
+
+    /**
+     * env: __veneers
+     *
+     * Manifests of veneers, each mounted read-only at its own store path
+     * inside the sandbox, where only the files it lists are reachable.
+     * Like hidden inputs, a manifest and its closure are not otherwise
+     * made available inside the sandbox.
+     */
+    std::set<Input> veneers;
+
+    /**
+     * env: __veneers
+     *
+     * Manifests of veneers, each mounted writable as the build user on the
+     * directory of the build's temporary directory it is keyed by, its
+     * changes kept outside the sandbox. A build that mounts a veneer where
+     * it would have copied a tree records the same paths.
+     */
+    std::map<std::string, Input, std::less<>> writableVeneers;
+
+    /**
      * env: __sandboxProfile
      *
      * Just for Darwin

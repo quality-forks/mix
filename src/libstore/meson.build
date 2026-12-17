@@ -74,6 +74,7 @@ check_funcs = [
   'open_tree',
   'move_mount',
   'mount_setattr',
+  'fsmount',
 ]
 foreach funcspec : check_funcs
   define_name = 'HAVE_' + funcspec.underscorify().to_upper()
