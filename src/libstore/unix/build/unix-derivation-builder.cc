@@ -321,18 +321,20 @@ AutoCloseFD UnixDerivationBuilderImpl::startBuild()
            We'll use during the build. */
         inputRewrites[hashPlaceholder(outputName)] = store->printStorePath(scratchPath);
 
+        /* Additional tasks if the final and scratch are both known and
+           differ, or the final path isn't known yet. */
+        if (!needsHashRewrite() || (status.known && status.known->path == scratchPath))
+            continue;
+
+        /* Ensure scratch path is ours to use. A killed builder can leave
+           its placeholder in the real store. We hold the output lock here. */
+        store->deleteScratchPath(scratchPath);
+        redirectedOutputs.insert(scratchPath);
+
         /* Additional tasks if we know the final path a priori. */
         if (!status.known || floating)
             continue;
-        auto fixedFinalPath = status.known->path;
-
-        /* Additional tasks if the final and scratch are both known and
-           differ. */
-        if (fixedFinalPath == scratchPath)
-            continue;
-
-        /* Ensure scratch path is ours to use. */
-        deletePath(store->printStorePath(scratchPath));
+        auto & fixedFinalPath = status.known->path;
 
         /* Rewrite and unrewrite paths */
         {
@@ -340,8 +342,6 @@ AutoCloseFD UnixDerivationBuilderImpl::startBuild()
             std::string h2{scratchPath.hashPart()};
             inputRewrites[h1] = h2;
         }
-
-        redirectedOutputs.insert_or_assign(std::move(fixedFinalPath), std::move(scratchPath));
     }
 
     /* Construct the environment passed to the builder. */
@@ -1002,11 +1002,10 @@ void UnixDerivationBuilderImpl::execBuilder(const Strings & args, const Strings 
 
 void UnixDerivationBuilderImpl::cleanupBuild(bool force)
 {
-    if (force) {
-        /* Delete unused redirected outputs (when doing hash rewriting). */
-        for (auto & i : redirectedOutputs)
-            deletePath(store->toRealPath(i.second));
-    }
+    /* Delete unused redirected outputs (when doing hash rewriting). */
+    for (auto & path : redirectedOutputs)
+        store->deleteScratchPath(path);
+    redirectedOutputs.clear();
 
     if (topTmpDir != "") {
         /* As an extra precaution, even in the event of `deletePath` failing to

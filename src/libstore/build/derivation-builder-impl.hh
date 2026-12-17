@@ -65,8 +65,7 @@ protected:
      * Hash rewriting.
      */
     StringMap inputRewrites, outputRewrites;
-    typedef std::map<StorePath, StorePath> RedirectedOutputs;
-    RedirectedOutputs redirectedOutputs;
+    StorePathSet redirectedOutputs;
 
     /**
      * The output paths used during the build.
@@ -78,9 +77,8 @@ protected:
      *   put here.
      *
      * - Floating content-addressing derivations do not know their final build
-     *   output paths until the outputs are hashed, so random locations are
-     *   used, and then renamed. The randomness helps guard against hidden
-     *   self-references.
+     *   output paths until the outputs are hashed, so they use a stable
+     *   placeholder per derivation and output name.
      */
     OutputPathMap scratchOutputs;
 

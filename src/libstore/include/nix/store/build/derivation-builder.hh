@@ -314,6 +314,8 @@ struct BuildingStore : StoreDirConfig
      */
     virtual ref<Store> makeRecursiveNixStore(RestrictionContext & ctx) = 0;
 
+    virtual void deleteScratchPath(const StorePath & path) = 0;
+
     std::filesystem::path toRealPath(const StorePath & storePath) const
     {
         return getRealStoreDir() / std::string(storePath.to_string());

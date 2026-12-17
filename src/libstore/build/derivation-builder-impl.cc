@@ -799,6 +799,16 @@ struct LocalBuildingStore : BuildingStore
         return localStore.config->getLocalSettings();
     }
 
+    void deleteScratchPath(const StorePath & path) override
+    {
+        auto realPath = toRealPath(path);
+        if (!pathExists(realPath))
+            return;
+        if (localStore.isValidPathUncached(path))
+            throw Error("refusing to delete registered scratch path '%s'", printStorePath(path));
+        deletePath(realPath);
+    }
+
     ref<Store> makeRecursiveNixStore(RestrictionContext & ctx) override
     {
         return makeRestrictedStore(
