@@ -149,6 +149,11 @@ struct BuildTimings
      */
     std::optional<std::chrono::microseconds> cpuUser, cpuSystem;
 
+    /**
+     * The most memory the build's cgroup held at once, in bytes.
+     */
+    std::optional<uint64_t> memoryPeak;
+
     bool operator==(const BuildTimings &) const noexcept = default;
     auto operator<=>(const BuildTimings &) const noexcept = default;
 };

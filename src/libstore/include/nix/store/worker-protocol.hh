@@ -169,6 +169,11 @@ struct WorkerProto
     static constexpr std::string_view featureDeepDerivationOutputMap = "deep-derivation-output-map";
 
     /**
+     * Feature for sending `BuildTimings::memoryPeak` with a `BuildResult`.
+     */
+    static constexpr std::string_view featureMemoryPeak = "memory-peak";
+
+    /**
      * A unidirectional read connection, to be used by the read half of the
      * canonical serializers below.
      */

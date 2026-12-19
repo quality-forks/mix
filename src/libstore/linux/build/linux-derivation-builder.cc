@@ -1738,6 +1738,7 @@ void ChrootLinuxDerivationBuilder::killSandbox(bool getStats)
         if (getStats) {
             timings.cpuUser = stats.cpuUser;
             timings.cpuSystem = stats.cpuSystem;
+            timings.memoryPeak = stats.memoryPeak;
         }
         return;
     }

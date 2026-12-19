@@ -76,6 +76,11 @@ CgroupStats getCgroupStats(const std::filesystem::path & cgroup)
         }
     }
 
+    auto peakPath = cgroup / "memory.peak";
+
+    if (pathExists(peakPath))
+        stats.memoryPeak = string2Int<uint64_t>(trim(readFile(peakPath)));
+
     return stats;
 }
 

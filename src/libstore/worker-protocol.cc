@@ -29,6 +29,7 @@ const WorkerProto::Version WorkerProto::latest = {
             std::string{WorkerProto::featureDeleteDeadSpecificReferrers},
             std::string{WorkerProto::featureAddTempRoots},
             std::string{WorkerProto::featureDeepDerivationOutputMap},
+            std::string{WorkerProto::featureMemoryPeak},
         },
 };
 
@@ -324,6 +325,17 @@ BuildResult WorkerProto::Serialise<BuildResult>::read(const StoreDirConfig & sto
         res.timings.cpuUser = WorkerProto::Serialise<std::optional<std::chrono::microseconds>>::read(store, conn);
         res.timings.cpuSystem = WorkerProto::Serialise<std::optional<std::chrono::microseconds>>::read(store, conn);
     }
+    if (conn.version.features.contains(WorkerProto::featureMemoryPeak)) {
+        switch (readNum<uint8_t>(conn.from)) {
+        case 0:
+            break;
+        case 1:
+            res.timings.memoryPeak = readNum<uint64_t>(conn.from);
+            break;
+        default:
+            throw Error("Invalid optional tag from remote");
+        }
+    }
 
     if (conn.version.features.contains(WorkerProto::featureRealisationWithPath)) {
         success.builtOutputs = WorkerProto::Serialise<std::map<OutputName, UnkeyedRealisation>>::read(store, conn);
@@ -374,6 +386,12 @@ void WorkerProto::Serialise<BuildResult>::write(
         if (conn.version >= WorkerProto::Version{.number = {1, 37}}) {
             WorkerProto::write(store, conn, res.timings.cpuUser);
             WorkerProto::write(store, conn, res.timings.cpuSystem);
+        }
+        if (conn.version.features.contains(WorkerProto::featureMemoryPeak)) {
+            if (res.timings.memoryPeak)
+                conn.to << uint8_t{1} << *res.timings.memoryPeak;
+            else
+                conn.to << uint8_t{0};
         }
 
         if (conn.version.features.contains(WorkerProto::featureRealisationWithPath)) {
