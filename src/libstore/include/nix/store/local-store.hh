@@ -396,6 +396,7 @@ private:
     void findTempRoots(Roots & roots, bool censor);
 
     AutoCloseFD openGCLock();
+    AutoCloseFD openGCCollectorLock();
 
 public:
 

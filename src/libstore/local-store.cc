@@ -503,6 +503,12 @@ AutoCloseFD LocalStore::openGCLock()
     return openLockFile(fnGCLock, /*create=*/true);
 }
 
+AutoCloseFD LocalStore::openGCCollectorLock()
+{
+    auto fnGCCollectorLock = config->stateDir.get() / "gc-collector.lock";
+    return openLockFile(fnGCCollectorLock, /*create=*/true);
+}
+
 void LocalStore::deleteStorePath(const std::filesystem::path & path, uint64_t & bytesFreed, bool isKnownPath)
 {
     try {
@@ -1809,7 +1815,10 @@ bool LocalStore::verifyStore(bool checkContents, RepairFlag repair)
     printInfo("reading the Nix store...");
 
     /* Acquire the global GC lock to get a consistent snapshot of
-       existing and valid paths. */
+       existing and valid paths. Take the collector lock in shared mode
+       first so background transient eviction yields to verification. */
+    auto fdGCCollectorLock = openGCCollectorLock();
+    FdLock gcCollectorLock(fdGCCollectorLock.get(), ltRead, true, "waiting for the big garbage collector lock...");
     auto fdGCLock = openGCLock();
     FdLock gcLock(fdGCLock.get(), ltRead, true, "waiting for the big garbage collector lock...");
 

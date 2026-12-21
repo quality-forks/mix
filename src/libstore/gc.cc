@@ -414,16 +414,22 @@ void LocalStore::collectGarbage(const GCOptions & options, GCResults & results)
     if (shouldDelete)
         deletePath(reservedPath);
 
+    bool evicting = options.action == GCOptions::gcEvictTransient;
+
+    /* A build waits for its eviction to end, so eviction yields to a
+       running collector or store verification, without yielding to a
+       brief shared lock on gc.lock from addTempRoots(). */
+    auto fdGCCollectorLock = openGCCollectorLock();
+    FdLock gcCollectorLock(
+        fdGCCollectorLock.get(), ltWrite, !evicting, "waiting for the big garbage collector lock...");
+    if (evicting && !gcCollectorLock.acquired)
+        return;
+
     /* Acquire the global GC root. Note: we don't use fdGCLock
        here because then in auto-gc mode, another thread could
        downgrade our exclusive lock. */
     auto fdGCLock = openGCLock();
-    bool evicting = options.action == GCOptions::gcEvictTransient;
-    FdLock gcLock(fdGCLock.get(), ltWrite, !evicting, "waiting for the big garbage collector lock...");
-    /* A build waits for its eviction to end, so eviction yields to a
-       running collector, which evicts too. */
-    if (evicting && !gcLock.acquired)
-        return;
+    FdLock gcLock(fdGCLock.get(), ltWrite, true, "waiting for the big garbage collector lock...");
 
     /* Synchronisation point to test ENOENT handling in
        addTempRoot(), see tests/gc-non-blocking.sh. */
