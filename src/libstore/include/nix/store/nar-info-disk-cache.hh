@@ -51,6 +51,8 @@ public:
     virtual void
     upsertNarInfo(const std::string & uri, const std::string & hashPart, std::shared_ptr<const ValidPathInfo> info) = 0;
 
+    virtual void removeNarInfo(const std::string & uri, const std::string & hashPart) = 0;
+
     virtual void upsertRealisation(const std::string & uri, const Realisation & realisation) = 0;
     virtual void upsertAbsentRealisation(const std::string & uri, const DrvOutput & id) = 0;
     virtual std::pair<Outcome, std::shared_ptr<Realisation>>

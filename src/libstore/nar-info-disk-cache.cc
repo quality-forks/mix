@@ -82,7 +82,7 @@ public:
     struct State
     {
         SQLite db;
-        SQLiteStmt insertCache, queryCache, insertNAR, insertMissingNAR, queryNAR, insertRealisation,
+        SQLiteStmt insertCache, queryCache, insertNAR, insertMissingNAR, deleteNAR, queryNAR, insertRealisation,
             insertMissingRealisation, queryRealisation, purgeCache;
         std::map<std::string, Cache> caches;
     };
@@ -120,6 +120,8 @@ public:
 
         state->insertMissingNAR.create(
             state->db, "insert or replace into NARs(cache, hashPart, timestamp, present) values (?, ?, ?, 0)");
+
+        state->deleteNAR.create(state->db, "delete from NARs where cache = ? and hashPart = ?");
 
         state->queryNAR.create(
             state->db,
@@ -381,6 +383,19 @@ public:
             } else {
                 state->insertMissingNAR.use().apply(cache.info.id).apply(hashPart).apply(time(nullptr)).exec();
             }
+        });
+    }
+
+    void removeNarInfo(const std::string & uri, const std::string & hashPart) override
+    {
+        retrySQLite<void>([&]() {
+            auto state(_state.lock());
+
+            auto cache(queryCacheRaw(*state, uri));
+            if (!cache)
+                return;
+
+            state->deleteNAR.use().apply(cache->info.id).apply(hashPart).exec();
         });
     }
 

@@ -382,5 +382,36 @@ _NIX_FORCE_HTTP=1 nix store info --store "file://$cacheDir"
 # and the cached metadata TTL is overridden to 0.
 _NIX_FORCE_HTTP=1 expectStderr 1 nix store info --store "file://$cacheDir" --refresh | grepQuiet "uploading.*is not supported"
 
-# Remove --refresh and it should work again.
 _NIX_FORCE_HTTP=1 nix store info --store "file://$cacheDir"
+
+# Stale cached .narinfo pointing at a deleted NAR URL must invalidate and
+# re-query once when the cache replaced the object under a new URL/compression.
+staleCache="$TEST_ROOT/stale-narinfo-cache"
+rm -rf "$staleCache"
+stalePath=$(nix-build dependencies.nix -A input0_drv --no-out-link)
+nix copy --to "file://$staleCache?compression=xz" "$stalePath"
+clearStore
+clearCacheCache
+
+_NIX_FORCE_HTTP=1 nix-store -r "$stalePath" --substituters "file://$staleCache" --no-require-sigs
+
+rm -rf "$staleCache"
+nix copy --to "file://$staleCache?compression=zstd" "$stalePath"
+clearStore
+
+_NIX_FORCE_HTTP=1 nix path-info --json --json-format 2 --store "file://$staleCache" "$stalePath" \
+    | jq -e --arg p "$(basename "$stalePath")" '.info[$p].url | endswith(".nar.xz")'
+
+_NIX_FORCE_HTTP=1 nix-store -r "$stalePath" --substituters "file://$staleCache" --no-require-sigs
+[ -e "$stalePath" ]
+
+_NIX_FORCE_HTTP=1 nix path-info --json --json-format 2 --store "file://$staleCache" "$stalePath" \
+    | jq -e --arg p "$(basename "$stalePath")" '.info[$p].url | endswith(".nar.zst")'
+
+# When the path is completely gone from the cache, the stale positive entry is
+# replaced by a negative cache entry instead of lingering until TTL expiry.
+rm -rf "$staleCache"/nar "$staleCache"/*.narinfo
+clearStore
+(! _NIX_FORCE_HTTP=1 nix-store -r "$stalePath" --substituters "file://$staleCache" --no-require-sigs)
+_NIX_FORCE_HTTP=1 nix path-info --json --json-format 2 --store "file://$staleCache" "$stalePath" \
+    | jq -e --arg p "$(basename "$stalePath")" '.info[$p] == null'

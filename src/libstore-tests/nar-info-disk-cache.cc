@@ -126,4 +126,44 @@ TEST(NarInfoDiskCacheImpl, create_and_read)
     }
 }
 
+TEST(NarInfoDiskCacheImpl, remove_nar_info)
+{
+    auto tmpDir = createTempDir();
+    AutoDelete delTmpDir(tmpDir);
+    auto dbPath(tmpDir / "test-remove-narinfo.sqlite");
+
+    auto cache = NarInfoDiskCache::getTest(
+        settings.getNarInfoDiskCacheSettings(), {.useWAL = settings.useSQLiteWAL}, dbPath);
+
+    // Removing from an unknown cache URI is a no-op.
+    cache->removeNarInfo("http://unknown", "00000000000000000000000000000000");
+
+    const std::string uri = "http://cache.example";
+    const std::string hashPart = "0123456789abcdfghijklmnpqrsvwxyz";
+    cache->createCache(uri, "/nix/store", {.wantMassQuery = true, .priority = 40});
+
+    auto narInfo = std::make_shared<NarInfo>(
+        "/nix/store",
+        StorePath(hashPart + "-hello"),
+        Hash::parseAnyPrefixed("sha256:0000000000000000000000000000000000000000000000000000000000000000"));
+    narInfo->url = "nar/stale.nar.xz";
+    narInfo->compression = CompressionAlgo::xz;
+    narInfo->narSize = 123;
+
+    cache->upsertNarInfo(uri, hashPart, narInfo);
+    {
+        auto [outcome, found] = cache->lookupNarInfo(uri, hashPart);
+        ASSERT_EQ(outcome, NarInfoDiskCache::oValid);
+        ASSERT_TRUE(found);
+        ASSERT_EQ(found->url, "nar/stale.nar.xz");
+    }
+
+    cache->removeNarInfo(uri, hashPart);
+    {
+        auto [outcome, found] = cache->lookupNarInfo(uri, hashPart);
+        ASSERT_EQ(outcome, NarInfoDiskCache::oUnknown);
+        ASSERT_FALSE(found);
+    }
+}
+
 } // namespace nix

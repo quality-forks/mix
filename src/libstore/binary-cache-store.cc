@@ -548,21 +548,43 @@ void BinaryCacheStore::narFromPath(const StorePath & storePath, Sink & sink)
 {
     auto info = queryPathInfo(storePath).cast<const NarInfo>();
 
-    /* makeDecompressionSink used to treat empty strings as "none". It seems
-       impossible that it would actually end up here with an empty string though
-       (since an empty `Compression: ' is treated as bzip2 when parsed from a
-       .narinfo file and the narinfo disk cache wouldn't handle empty strings).
-       TODO: Revisit this and convert to an assert probably or even made
-       compression a non-optional field. */
-    auto decompressor = makeDecompressionSink(info->compression.value_or(CompressionAlgo::none), sink);
+    auto fetch = [&](const NarInfo & narInfo) {
+        /* makeDecompressionSink used to treat empty strings as "none". It seems
+           impossible that it would actually end up here with an empty string though
+           (since an empty `Compression: ' is treated as bzip2 when parsed from a
+           .narinfo file and the narinfo disk cache wouldn't handle empty strings).
+           TODO: Revisit this and convert to an assert probably or even made
+           compression a non-optional field. */
+        auto decompressor = makeDecompressionSink(narInfo.compression.value_or(CompressionAlgo::none), sink);
+        getFile(narInfo.url, *decompressor);
+        decompressor->finish();
+    };
 
     try {
-        getFile(info->url, *decompressor);
+        fetch(*info);
     } catch (NoSuchBinaryCacheFile & e) {
-        throw SubstituteGone(std::move(e.info()));
-    }
+        /* A cached .narinfo can point at a stale NAR URL or compression after
+           the cache re-compressed or rotated objects. Drop the cached entry
+           and re-query .narinfo once before giving up. */
+        invalidatePathInfoCacheFor(storePath);
 
-    decompressor->finish();
+        std::optional<ref<const NarInfo>> fresh;
+        try {
+            fresh = queryPathInfo(storePath).cast<const NarInfo>();
+        } catch (InvalidPath &) {
+            throw SubstituteGone(std::move(e.info()));
+        }
+
+        if (((*fresh)->url == info->url && (*fresh)->compression == info->compression)
+            || (*fresh)->narHash != info->narHash || (*fresh)->narSize != info->narSize)
+            throw SubstituteGone(std::move(e.info()));
+
+        try {
+            fetch(**fresh);
+        } catch (NoSuchBinaryCacheFile & e2) {
+            throw SubstituteGone(std::move(e2.info()));
+        }
+    }
 }
 
 void BinaryCacheStore::queryPathInfoUncached(

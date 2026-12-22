@@ -446,6 +446,9 @@ void Store::invalidatePathInfoCacheFor(const StorePath & path)
 {
     if (pathInfoCache)
         pathInfoCache->lock()->erase(path);
+    if (diskCache)
+        diskCache->removeNarInfo(
+            config.getReference().render(/*FIXME withParams=*/false), std::string(path.hashPart()));
 }
 
 std::map<std::string, std::optional<StorePath>> Store::queryStaticPartialDerivationOutputMap(const StorePath & path)
