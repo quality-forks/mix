@@ -1042,7 +1042,12 @@ static void performOp(
     case WorkerProto::Op::RegisterDrvOutput: {
         logger->startWork();
         auto realisation = WorkerProto::Serialise<Realisation>::read(*store, rconn);
-        store->registerDrvOutput(realisation, CheckSigs);
+        bool dontCheckSigs = false;
+        if (conn.protoVersion.features.contains(WorkerProto::featureRegisterDrvOutputCheckSigs))
+            conn.from >> dontCheckSigs;
+        if (!trusted && dontCheckSigs)
+            dontCheckSigs = false;
+        store->registerDrvOutput(realisation, dontCheckSigs ? NoCheckSigs : CheckSigs);
         logger->stopWork();
         break;
     }

@@ -137,7 +137,12 @@ static std::optional<StorePath> resolveDerivationPath(
 {
     auto resolved = resolveSingleDerivedPath(store, drvPath, evalStore_, queryRealisation, caches);
     auto & evalStore = evalStore_ ? *evalStore_ : store;
-    if (resolved && std::holds_alternative<SingleDerivedPath::Built>(drvPath.raw()) && !evalStore.isValidPath(*resolved)
+    /* Without CA build traces, a produced derivation absent from the store
+       cannot have its outputs looked up without reading it. With CA build
+       traces, deepQueryPartialDerivationOutputImpl looks up the trace entry
+       directly without reading the missing derivation. */
+    if (resolved && std::holds_alternative<SingleDerivedPath::Built>(drvPath.raw())
+        && !experimentalFeatureSettings.isEnabled(Xp::CaDerivations) && !evalStore.isValidPath(*resolved)
         && !store.isValidPath(*resolved))
         return std::nullopt;
     return resolved;

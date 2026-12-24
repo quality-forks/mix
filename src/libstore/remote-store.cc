@@ -515,12 +515,19 @@ void RemoteStore::addMultipleToStore(
         conn->tempRootsPinned.upsert(path, {});
 }
 
-void RemoteStore::registerDrvOutputUnchecked(const Realisation & info)
+void RemoteStore::registerDrvOutput(const Realisation & info, CheckSigsFlag checkSigs)
 {
     auto conn(getConnection());
     conn->to << WorkerProto::Op::RegisterDrvOutput;
     WorkerProto::write(*this, *conn, info);
+    if (conn->protoVersion.features.contains(WorkerProto::featureRegisterDrvOutputCheckSigs))
+        conn->to << (checkSigs == NoCheckSigs);
     conn.processStderr();
+}
+
+void RemoteStore::registerDrvOutputUnchecked(const Realisation & info)
+{
+    registerDrvOutput(info, NoCheckSigs);
 }
 
 void RemoteStore::submitOutput(const SingleDerivedPath & path, const OutputName & output)

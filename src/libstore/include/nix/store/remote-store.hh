@@ -111,6 +111,8 @@ public:
     void
     addMultipleToStore(PathsSource && pathsToCopy, Activity & act, RepairFlag repair, CheckSigsFlag checkSigs) override;
 
+    void registerDrvOutput(const Realisation & info, CheckSigsFlag checkSigs) override;
+
     void registerDrvOutputUnchecked(const Realisation & info) override;
 
     void submitOutput(const SingleDerivedPath & path, const OutputName & output) override;

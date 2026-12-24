@@ -192,18 +192,30 @@ Goal::Co<BuildResult> DerivationGoal::haveDerivation(std::map<StorePath, SingleD
         /* An impure input builds anew each time, so a resolution through
            one never settles. */
         bool settles = co_await runOnHelperThread([&] {
-            return std::ranges::all_of(drv->inputs, [&](const SingleDerivedPath & input) {
+            std::function<bool(const SingleDerivedPath &)> isPure = [&](const SingleDerivedPath & input) -> bool {
                 auto * built = std::get_if<SingleDerivedPath::Built>(&input.raw());
                 if (!built)
                     return true;
-                auto * inputDrvPath = std::get_if<SingleDerivedPath::Opaque>(&built->drvPath->raw());
-                if (!inputDrvPath)
+                if (!isPure(*built->drvPath))
                     return false;
-                for (auto * drvStore : {&worker.evalStore, &worker.store})
-                    if (drvStore->isValidPath(inputDrvPath->path))
-                        return !type(drvStore->readDerivation(inputDrvPath->path)).isImpure();
-                return false;
-            });
+                auto checkDrv = [&](const StorePath & p) {
+                    for (auto * drvStore : {&worker.evalStore, &worker.store})
+                        if (drvStore->isValidPath(p))
+                            return !type(drvStore->readDerivation(p)).isImpure();
+                    /* A derivation absent from the store was satisfied from the
+                       build trace without obtaining it, and impure derivations
+                       never enter the build trace. */
+                    return true;
+                };
+                if (auto * inputDrvPath = std::get_if<SingleDerivedPath::Opaque>(&built->drvPath->raw()))
+                    return checkDrv(inputDrvPath->path);
+                try {
+                    return checkDrv(resolveDerivedPath(worker.store, *built->drvPath, &worker.evalStore));
+                } catch (MissingRealisation &) {
+                    return false;
+                }
+            };
+            return std::ranges::all_of(drv->inputs, isPure);
         });
 
         if (auto * localStore = dynamic_cast<LocalStore *>(&worker.store); localStore && settles) {

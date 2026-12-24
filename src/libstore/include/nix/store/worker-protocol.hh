@@ -174,6 +174,13 @@ struct WorkerProto
     static constexpr std::string_view featureMemoryPeak = "memory-peak";
 
     /**
+     * Feature for sending `dontCheckSigs` with `RegisterDrvOutput` so trusted
+     * clients can register unsigned realisations (e.g. from remote builders or
+     * `--no-check-sigs`).
+     */
+    static constexpr std::string_view featureRegisterDrvOutputCheckSigs = "register-drv-output-check-sigs";
+
+    /**
      * A unidirectional read connection, to be used by the read half of the
      * canonical serializers below.
      */

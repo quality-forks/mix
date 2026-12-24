@@ -62,4 +62,51 @@ TEST_F(ResolveDerivedPathTest, nestedOutputOfCollectedDerivation)
     EXPECT_THROW(resolveDerivedPath(*store, req), MissingRealisation);
 }
 
+// producer^out is realised to an inner drv that was collected/never fetched,
+// while inner^out IS present in the build trace; resolving a consumer depending
+// on producer^out^out must follow the build trace instead of failing.
+TEST_F(ResolveDerivedPathTest, resolvesConsumerThroughAbsentProducedDrvWithBuildTrace)
+{
+    auto producer = store->writeDerivation(textDrv("inner.drv"));
+    StorePath inner{"g1w7hy3qg1w7hy3qg1w7hy3qg1w7hy3q-inner.drv"};
+    StorePath innerOut{"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-inner-out"};
+
+    store->registerDrvOutput(Realisation{{.outPath = inner}, DrvOutput{producer, "out"}}, NoCheckSigs);
+    store->registerDrvOutput(Realisation{{.outPath = innerOut}, DrvOutput{inner, "out"}}, NoCheckSigs);
+    ASSERT_FALSE(store->isValidPath(inner));
+
+    auto innerReq = SingleDerivedPath::Built{
+        .drvPath = make_ref<SingleDerivedPath>(SingleDerivedPath::Built{
+            .drvPath = makeConstantStorePathRef(producer),
+            .output = "out",
+        }),
+        .output = "out",
+    };
+
+    EXPECT_EQ(resolveDerivedPath(*store, innerReq), innerOut);
+
+    // Consumer derivation depending on producer^out^out (dynamic derivation input)
+    Derivation consumer = textDrv("consumer.drv");
+    consumer.inputs.insert(innerReq);
+    auto consumerPath = store->writeDerivation(consumer);
+
+    // Its resolved form has innerOut as an opaque input source
+    Derivation consumerResolved = textDrv("consumer.drv");
+    consumerResolved.inputs.insert(SingleDerivedPath::Opaque{.path = innerOut});
+    auto consumerResolvedPath = computeStorePath(*store, consumerResolved);
+    StorePath consumerOut{"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-consumer-out"};
+
+    store->registerDrvOutput(
+        Realisation{{.outPath = consumerOut}, DrvOutput{consumerResolvedPath, "out"}}, NoCheckSigs);
+
+    EXPECT_EQ(
+        resolveDerivedPath(
+            *store,
+            SingleDerivedPath::Built{
+                .drvPath = makeConstantStorePathRef(consumerPath),
+                .output = "out",
+            }),
+        consumerOut);
+}
+
 } // namespace nix

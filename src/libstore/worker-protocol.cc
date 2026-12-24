@@ -30,6 +30,7 @@ const WorkerProto::Version WorkerProto::latest = {
             std::string{WorkerProto::featureAddTempRoots},
             std::string{WorkerProto::featureDeepDerivationOutputMap},
             std::string{WorkerProto::featureMemoryPeak},
+            std::string{WorkerProto::featureRegisterDrvOutputCheckSigs},
         },
 };
 

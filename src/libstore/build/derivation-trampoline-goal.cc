@@ -159,6 +159,19 @@ Goal::Co<DerivationTrampolineGoal::LoadedDerivation> DerivationTrampolineGoal::l
 
        Resolving a produced derivation walks its producer's inputs through
        the store database, which would hold up every other goal. */
+    auto extractDrvPath = [&](const Goal & goal) -> std::optional<StorePath> {
+        if (auto * opaque = std::get_if<SingleDerivedPath::Opaque>(&drvReq->raw()))
+            return opaque->path;
+        auto * built = std::get_if<SingleDerivedPath::Built>(&drvReq->raw());
+        auto * success = goal.buildResult ? goal.buildResult->tryGetSuccess() : nullptr;
+        if (built && success)
+            if (auto * realisation = get(success->builtOutputs, built->output))
+                return realisation->outPath;
+        return std::nullopt;
+    };
+
+    std::optional<StorePath> drvPathOpt;
+
     if (auto optDrvPath = co_await runOnHelperThread([this]() -> std::optional<StorePath> {
             if (buildMode != bmNormal)
                 return std::nullopt;
@@ -184,10 +197,14 @@ Goal::Co<DerivationTrampolineGoal::LoadedDerivation> DerivationTrampolineGoal::l
             fmt("already have drv '%s' for '%s', can go straight to building",
                 worker.store.printStorePath(*optDrvPath),
                 drvReq->to_string(worker.store)));
+        drvPathOpt = std::move(*optDrvPath);
     } else {
         trace("need to obtain drv we want to build");
-        Goals waitees{worker.makeGoal(DerivedPath::fromSingle(*drvReq))};
+        auto obtainGoal = worker.makeGoal(DerivedPath::fromSingle(*drvReq));
+        Goals waitees{obtainGoal};
         nrFailed = co_await await(std::move(waitees));
+        if (nrFailed == 0)
+            drvPathOpt = extractDrvPath(*obtainGoal);
     }
 
     trace("outer load and build derivation");
@@ -199,7 +216,9 @@ Goal::Co<DerivationTrampolineGoal::LoadedDerivation> DerivationTrampolineGoal::l
         }};
     }
 
-    StorePath drvPath = co_await runOnHelperThread([this] { return resolveDerivedPath(worker.store, *drvReq); });
+    StorePath drvPath = drvPathOpt
+                            ? std::move(*drvPathOpt)
+                            : co_await runOnHelperThread([this] { return resolveDerivedPath(worker.store, *drvReq); });
 
     /* `drvPath' should already be a root, but let's be on the safe
        side: if the user forgot to make it a root, we wouldn't want
@@ -212,8 +231,12 @@ Goal::Co<DerivationTrampolineGoal::LoadedDerivation> DerivationTrampolineGoal::l
        can land between obtaining it above and rooting it, so a built one is
        obtained once more now that it is rooted. */
     if (!haveDrv() && std::holds_alternative<SingleDerivedPath::Built>(drvReq->raw())) {
-        if (co_await await(Goals{worker.makeGoal(DerivedPath::fromSingle(*drvReq))}) == 0) {
-            drvPath = co_await runOnHelperThread([this] { return resolveDerivedPath(worker.store, *drvReq); });
+        auto retryGoal = worker.makeGoal(DerivedPath::fromSingle(*drvReq));
+        if (co_await await(Goals{retryGoal}) == 0) {
+            if (auto retryPath = extractDrvPath(*retryGoal))
+                drvPath = std::move(*retryPath);
+            else
+                drvPath = co_await runOnHelperThread([this] { return resolveDerivedPath(worker.store, *drvReq); });
             worker.evalStore.addTempRoot(drvPath);
         }
         if (!haveDrv())
