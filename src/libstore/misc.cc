@@ -204,21 +204,41 @@ MissingPaths Store::queryMissing(const std::vector<DerivedPath> & targets)
             edges.insert(DerivedPath::Built{make_ref<SingleDerivedPath>(inputDrv), std::move(outputs)});
     };
 
+    auto tryResolveDrvPath = [&](this auto & self, const SingleDerivedPath & req) -> std::optional<StorePath> {
+        return std::visit(
+            overloaded{
+                [&](const SingleDerivedPath::Opaque & bo) -> std::optional<StorePath> { return bo.path; },
+                [&](const SingleDerivedPath::Built & bfd) -> std::optional<StorePath> {
+                    auto drvPath = self(*bfd.drvPath);
+                    if (!drvPath)
+                        return std::nullopt;
+                    if (!isValidPath(*drvPath) && !experimentalFeatureSettings.isEnabled(Xp::CaDerivations))
+                        return std::nullopt;
+                    return deepQueryPartialDerivationOutput(*this, *drvPath, bfd.output);
+                },
+            },
+            req.raw());
+    };
+
     GetEdgesAsync<DerivedPath> getEdges = [&](const DerivedPath & req) -> asio::awaitable<std::set<DerivedPath>> {
         std::set<DerivedPath> edges;
 
         co_await std::visit(
             overloaded{
                 [&](const DerivedPath::Built & bfd) -> asio::awaitable<void> {
-                    auto drvPathP = std::get_if<DerivedPath::Opaque>(&*bfd.drvPath);
-                    if (!drvPathP) {
-                        // TODO make work in this case.
-                        warn(
-                            "Ignoring dynamic derivation %s while querying missing paths; not yet implemented",
-                            bfd.drvPath->to_string(*this));
-                        co_return;
+                    std::optional<StorePath> drvPathOpt;
+                    if (auto * drvPathP = std::get_if<SingleDerivedPath::Opaque>(&*bfd.drvPath)) {
+                        drvPathOpt = drvPathP->path;
+                    } else {
+                        drvPathOpt = tryResolveDrvPath(*bfd.drvPath);
+                        if (!drvPathOpt || !isValidPath(*drvPathOpt)) {
+                            /* The dynamic derivation has not been produced yet (or was
+                               evicted), so traverse the producing derivation instead. */
+                            edges.insert(DerivedPath::fromSingle(*bfd.drvPath));
+                            co_return;
+                        }
                     }
-                    auto & drvPath = drvPathP->path;
+                    auto & drvPath = *drvPathOpt;
 
                     if (!isValidPath(drvPath)) {
                         // FIXME: we could try to substitute the derivation.
