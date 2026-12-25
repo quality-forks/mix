@@ -922,17 +922,23 @@ static void mountVeneerCache(
         throw SysError("mounting a tmpfs on the veneer cache %s", PathFmt(cache));
 }
 
-ChrootLinuxDerivationBuilder::Veneer ChrootLinuxDerivationBuilder::mountVeneer(
-    const StorePath & manifest, const std::filesystem::path & target, bool writable)
+LinuxVeneer mountLinuxVeneer(
+    BuildingStore & store,
+    const StorePath & drvPath,
+    const std::filesystem::path & topTmpDir,
+    size_t index,
+    const StorePath & manifest,
+    const std::filesystem::path & target,
+    bool writable)
 {
-    auto & localSettings = store->getLocalSettings();
+    auto & localSettings = store.getLocalSettings();
     auto & helper = localSettings.veneerHelper.get();
     if (!helper)
-        throw Error("'%s' mounts veneers, but 'veneer-helper' is not set", store->printStorePath(drvPath));
+        throw Error("'%s' mounts veneers, but 'veneer-helper' is not set", store.printStorePath(drvPath));
     if (getuid() != 0)
-        throw Error("'%s' mounts veneers, which only Nix running as root can", store->printStorePath(drvPath));
+        throw Error("'%s' mounts veneers, which only Nix running as root can", store.printStorePath(drvPath));
     mountVeneerCache(
-        *helper, localSettings.veneerCacheDir.get(), localSettings.veneerCacheSize.get(), store->getRealStoreDir());
+        *helper, localSettings.veneerCacheDir.get(), localSettings.veneerCacheSize.get(), store.getRealStoreDir());
 
     OsStrings args{
         "veneer",
@@ -940,12 +946,12 @@ ChrootLinuxDerivationBuilder::Veneer ChrootLinuxDerivationBuilder::mountVeneer(
         "--cache",
         localSettings.veneerCacheDir.get().native(),
         "--store-dir",
-        store->storeDir,
+        store.storeDir,
         "--size",
         std::to_string(localSettings.veneerCacheSize.get()),
         "--spill",
-        (topTmpDir / "veneer-trees" / std::to_string(veneers.size())).native(),
-        store->toRealPath(manifest).native(),
+        (topTmpDir / "veneer-trees" / std::to_string(index)).native(),
+        store.toRealPath(manifest).native(),
     };
 
     /* Only a veneer the cache lacks needs the manifest's references, which
@@ -959,18 +965,18 @@ ChrootLinuxDerivationBuilder::Veneer ChrootLinuxDerivationBuilder::mountVeneer(
            to, all of which the top manifest's closure holds. */
         StorePathSet referenced;
         for (auto & layer : tried.lines)
-            for (auto & reference : store->queryReferences(StorePath(layer.filename().string())))
+            for (auto & reference : store.queryReferences(StorePath(layer.filename().string())))
                 referenced.insert(reference);
         references.emplace();
         for (auto & reference : referenced)
-            *references += store->printStorePath(reference) + "\n";
+            *references += store.printStorePath(reference) + "\n";
         args.insert(std::prev(args.end()), "--references");
         return buildVeneer(*helper, args, references).lines;
     };
 
     /* Eviction may remove a veneer between the helper printing its path and
        the lock on it, after which the path names nothing. */
-    Veneer veneer{.target = target, .writable = writable};
+    LinuxVeneer veneer{.target = target, .writable = writable};
     try {
         std::vector<std::filesystem::path> trees;
         auto lockAll = [&] {
@@ -1002,10 +1008,10 @@ ChrootLinuxDerivationBuilder::Veneer ChrootLinuxDerivationBuilder::mountVeneer(
         std::vector<std::pair<const char *, std::string>> options;
         for (auto & tree : trees)
             options.emplace_back("lowerdir+", tree.native());
-        options.emplace_back("datadir+", store->getRealStoreDir().native());
+        options.emplace_back("datadir+", store.getRealStoreDir().native());
         options.emplace_back("metacopy", "on");
         if (writable) {
-            auto changes = topTmpDir / "veneers" / std::to_string(veneers.size());
+            auto changes = topTmpDir / "veneers" / std::to_string(index);
             createDirs(changes / "upper");
             createDirs(changes / "work");
             options.emplace_back("upperdir", (changes / "upper").native());
@@ -1025,10 +1031,73 @@ ChrootLinuxDerivationBuilder::Veneer ChrootLinuxDerivationBuilder::mountVeneer(
         if (!veneer.mount)
             throw SysError("mounting the overlay");
     } catch (Error & e) {
-        e.addTrace({}, "while mounting the veneer of '%s'", store->printStorePath(manifest));
+        e.addTrace({}, "while mounting the veneer of '%s'", store.printStorePath(manifest));
         throw;
     }
     return veneer;
+}
+
+void idmapLinuxVeneer(Descriptor mountFd, uid_t uid, gid_t gid, uint32_t count)
+{
+    Pipe entered, done;
+    entered.create();
+    done.create();
+    Pid child = startProcess([&] {
+        done.writeSide.close();
+        if (unshare(CLONE_NEWUSER) == -1)
+            _exit(1);
+        writeFull(entered.writeSide.get(), "1");
+        entered.writeSide.close();
+        char c;
+        while (::read(done.readSide.get(), &c, 1) == -1 && errno == EINTR)
+            ;
+        _exit(0);
+    });
+    entered.writeSide.close();
+    done.readSide.close();
+    if (drainFD(entered.readSide.get()) != "1")
+        throw Error("creating the user namespace of the writable veneer");
+
+    auto proc = procPath / std::to_string(static_cast<pid_t>(child));
+    writeFile(proc / "uid_map", fmt("0 %d %d", uid, count));
+    writeFile(proc / "gid_map", fmt("0 %d %d", gid, count));
+    AutoCloseFD userNamespace = open((proc / "ns" / "user").c_str(), O_RDONLY | O_CLOEXEC);
+    if (!userNamespace)
+        throw SysError("opening the user namespace of the writable veneer");
+    done.writeSide.close();
+    child.wait();
+
+    struct
+    {
+        uint64_t attrSet, attrClear, propagation, userNamespace;
+    } attributes{.attrSet = MOUNT_ATTR_IDMAP, .userNamespace = uint64_t(userNamespace.get())};
+
+    if (::syscall(__NR_mount_setattr, mountFd, "", AT_EMPTY_PATH, &attributes, sizeof(attributes)) == -1)
+        throw SysError("mapping the owner of the writable veneer");
+}
+
+void attachLinuxVeneer(Descriptor mountFd, const std::filesystem::path & mountPoint)
+{
+    createDirs(mountPoint);
+    auto dest = openDirectory(mountPoint, FinalSymlink::DontFollow);
+    if (!dest)
+        throw SysError(dest.error(), "opening directory %s", PathFmt(mountPoint));
+    if (::move_mount(mountFd, "", dest.value().get(), "", MOVE_MOUNT_F_EMPTY_PATH | MOVE_MOUNT_T_EMPTY_PATH) == -1)
+        throw SysError("mounting the veneer onto %s", PathFmt(mountPoint));
+}
+
+void detachLinuxVeneer(LinuxVeneer & veneer) noexcept
+{
+    if (!veneer.attached.empty()) {
+        ::umount2(veneer.attached.c_str(), MNT_DETACH);
+        veneer.attached.clear();
+    }
+}
+
+ChrootLinuxDerivationBuilder::Veneer ChrootLinuxDerivationBuilder::mountVeneer(
+    const StorePath & manifest, const std::filesystem::path & target, bool writable)
+{
+    return mountLinuxVeneer(*store, drvPath, topTmpDir, veneers.size(), manifest, target, writable);
 }
 
 std::optional<std::pair<std::filesystem::path, Descriptor>>

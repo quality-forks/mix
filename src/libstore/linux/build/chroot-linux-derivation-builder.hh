@@ -2,6 +2,7 @@
 
 #include "chroot-derivation-builder.hh"
 #include "linux-derivation-builder.hh"
+#include "veneers.hh"
 
 namespace nix {
 
@@ -39,18 +40,7 @@ struct ChrootLinuxDerivationBuilder : ChrootDerivationBuilder, LinuxDerivationBu
 
     std::optional<std::pair<std::filesystem::path, Descriptor>> inVeneer(const std::filesystem::path & file) override;
 
-    /**
-     * A veneer of `__veneers`, the overlay the builder moves onto
-     * `target`, and a shared lock on its metadata tree, which the veneer
-     * cache evicts only once no build holds it. The overlay closes first.
-     */
-    struct Veneer
-    {
-        std::filesystem::path target;
-        bool writable;
-        std::vector<AutoCloseFD> locks;
-        AutoCloseFD mount;
-    };
+    using Veneer = LinuxVeneer;
 
     std::vector<Veneer> veneers;
 

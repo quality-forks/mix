@@ -2,8 +2,12 @@
 #include "nix/util/logging.hh"
 
 #include "unix-derivation-builder-impl.hh"
+#ifdef __linux__
+#  include "veneers.hh"
+#endif
 
 #include <fcntl.h>
+#include <unistd.h>
 
 namespace nix {
 
@@ -12,6 +16,9 @@ namespace {
 struct ExternalDerivationBuilder : UnixDerivationBuilderImpl
 {
     ExternalBuilder externalBuilder;
+#ifdef __linux__
+    std::vector<LinuxVeneer> veneers;
+#endif
 
     ExternalDerivationBuilder(
         std::shared_ptr<BuildingStore> store,
@@ -23,6 +30,43 @@ struct ExternalDerivationBuilder : UnixDerivationBuilderImpl
     {
         experimentalFeatureSettings.require(Xp::ExternalBuilders);
     }
+
+#ifdef __linux__
+    std::optional<std::pair<std::filesystem::path, Descriptor>>
+    inVeneer(const std::filesystem::path & file) override
+    {
+        for (auto & veneer : veneers) {
+            auto relative = file.lexically_relative(veneer.target);
+            if (!relative.empty() && *relative.begin() != "..")
+                return std::pair{relative, veneer.mount.get()};
+        }
+        return std::nullopt;
+    }
+
+    void releaseVeneers() noexcept
+    {
+        if (veneers.empty())
+            return;
+        for (auto & veneer : veneers)
+            detachLinuxVeneer(veneer);
+        veneers.clear();
+    }
+
+    BuilderExit unprepareBuild() override
+    {
+        /* The veneers outlive the recursive daemon, which opens build files
+           through them via inVeneer(). */
+        auto builderExit = UnixDerivationBuilderImpl::unprepareBuild();
+        releaseVeneers();
+        return builderExit;
+    }
+
+    void cleanupBuild(bool force) override
+    {
+        releaseVeneers();
+        UnixDerivationBuilderImpl::cleanupBuild(force);
+    }
+#endif
 
     std::filesystem::path tmpDirInSandbox() override
     {
@@ -81,12 +125,42 @@ struct ExternalDerivationBuilder : UnixDerivationBuilderImpl
                 l.emplace(i.first, store->printStorePath(i.second));
             json.emplace("outputs", std::move(l));
         }
-        /* The builder writes each veneer itself, from the manifest's
-           references listed in a file beside build.json. */
+        /* On Linux as root, Nix mounts each veneer before dropping privileges
+           so an unprivileged external builder can bind-mount it and
+           builder-rpc-v0 can read files through inVeneer(). Elsewhere, the
+           builder writes each veneer itself from the references file. */
         if (!manifests.empty()) {
             createDir(topTmpDir / "veneers", 0755);
             auto l = nlohmann::json::array();
+#ifdef __linux__
+            const bool preMount = getuid() == 0;
+#else
+            const bool preMount = false;
+#endif
             auto add = [&](const StorePath & manifest, const std::filesystem::path & target, bool writable) {
+#ifdef __linux__
+                if (preMount) {
+                    auto index = veneers.size();
+                    auto mounted = mountLinuxVeneer(*store, drvPath, topTmpDir, index, manifest, target, writable);
+                    if (writable)
+                        idmapLinuxVeneer(
+                            mounted.mount.get(),
+                            buildUser ? buildUser->getUID() : getuid(),
+                            buildUser ? buildUser->getGID() : getgid(),
+                            buildUser ? buildUser->getUIDCount() : 1);
+                    auto mountPoint = topTmpDir / "veneers" / "mounted" / std::to_string(index);
+                    attachLinuxVeneer(mounted.mount.get(), mountPoint);
+                    mounted.attached = mountPoint;
+                    veneers.push_back(std::move(mounted));
+                    l.push_back({
+                        {"manifest", store->printStorePath(manifest)},
+                        {"target", target.native()},
+                        {"writable", writable},
+                        {"mounted", mountPoint.native()},
+                    });
+                    return;
+                }
+#endif
                 auto references = topTmpDir / "veneers" / std::to_string(l.size());
                 /* The files of every layer below the manifest take bytes from
                    what that layer refers to. */
