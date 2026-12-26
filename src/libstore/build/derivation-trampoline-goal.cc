@@ -118,7 +118,10 @@ Goal::Co<std::optional<BuildResult>> DerivationTrampolineGoal::substituteFromBui
 
 /* A produced derivation that is already valid is built without its
    producer's goal running, so the capabilities the producer names are
-   realised here, which roots them before the produced build looks them up. */
+   realised here, which roots them before the produced build looks them up.
+   If the producer derivation itself is no longer present locally (for
+   example after GC or when the produced derivation was resolved from a
+   build trace), skip inspecting it rather than failing the build. */
 Goal::Co<bool> DerivationTrampolineGoal::realiseRequiredCapabilities()
 {
     auto * built = std::get_if<SingleDerivedPath::Built>(&drvReq->raw());
@@ -126,19 +129,21 @@ Goal::Co<bool> DerivationTrampolineGoal::realiseRequiredCapabilities()
     if (!base)
         co_return true;
 
-    auto options = co_await runOnHelperThread([&] {
-        auto producer = [&] {
-            for (auto * drvStore : {&worker.evalStore, &worker.store})
-                if (drvStore->isValidPath(base->path))
-                    return drvStore->readDerivation(base->path);
-            throw Error("producer '%s' is not valid", worker.store.printStorePath(base->path));
-        }();
-        return derivation::optionsFromStructuredAttrs(
-            worker.store, producer.inputs, producer.env, get(producer.structuredAttrs));
+    auto requiredCapabilities = co_await runOnHelperThread([&]() -> std::set<SingleDerivedPath> {
+        for (auto * drvStore : {&worker.evalStore, &worker.store}) {
+            drvStore->addTempRoot(base->path);
+            if (drvStore->isValidPath(base->path)) {
+                auto producer = drvStore->readDerivation(base->path);
+                return derivation::optionsFromStructuredAttrs(
+                           worker.store, producer.inputs, producer.env, get(producer.structuredAttrs))
+                    .requiredCapabilities;
+            }
+        }
+        return {};
     });
 
     Goals waitees;
-    for (auto & input : options.requiredCapabilities)
+    for (auto & input : requiredCapabilities)
         waitees.push_back(worker.makeGoal(DerivedPath::fromSingle(input)));
     if (waitees.empty())
         co_return true;
