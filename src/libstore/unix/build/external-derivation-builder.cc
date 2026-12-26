@@ -115,7 +115,7 @@ struct ExternalDerivationBuilder : UnixDerivationBuilderImpl
         {
             auto l = nlohmann::json::array();
             for (auto & i : inputPaths)
-                if (!manifests.contains(i))
+                if (!hiddenInputPaths.contains(i))
                     l.push_back(store->printStorePath(i));
             json.emplace("inputPaths", std::move(l));
         }

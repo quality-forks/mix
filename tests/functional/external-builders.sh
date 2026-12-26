@@ -49,6 +49,37 @@ nix build -L --file "$expr" --out-link "$TEST_ROOT/result" \
 
 [[ $(cat "$TEST_ROOT/result") = foobar ]]
 
+hidden_expr="$TEST_ROOT/hidden.nix"
+cat > "$hidden_expr" <<EOF
+with import ${config_nix};
+let
+  leaf = builtins.toFile "hidden-leaf" "secret";
+  root = builtins.toFile "hidden-root" "\${leaf}";
+in
+mkDerivation {
+  name = "external-hidden";
+  system = "x68_46-xunil";
+  hiddenInputs = [ root ];
+  buildCommand = "";
+}
+EOF
+
+hidden_builder="$TEST_ROOT/hidden-builder.sh"
+{
+  echo "#! $SHELL -e"
+  echo "PATH=${PATH@Q}"
+  cat <<'EOF'
+[[ $(jq '[.inputPaths[] | select(endswith("-hidden-root") or endswith("-hidden-leaf"))] | length' < "$1") = 0 ]]
+printf "\2\n"
+printf ok > "$(jq -r .env.out < "$1")"
+EOF
+} > "$hidden_builder"
+chmod +x "$hidden_builder"
+
+nix build --file "$hidden_expr" --no-link \
+  --extra-experimental-features external-builders \
+  --external-builders "[{\"systems\": [\"x68_46-xunil\"], \"args\": [], \"program\": \"$hidden_builder\"}]"
+
 [[ -n ${_NIX_TEST_VENEER_HELPER-} ]] || skipTest "_NIX_TEST_VENEER_HELPER names no veneer helper"
 
 veneers_expr="$TEST_ROOT/veneers.nix"
