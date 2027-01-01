@@ -501,10 +501,11 @@ public:
         R"(
             *Linux only*
 
-            Where [`veneer-helper`](#conf-veneer-helper) keeps the metadata trees
-            it writes. Nix mounts a tmpfs of its own there, sized by
-            [`veneer-cache-size`](#conf-veneer-cache-size), since a veneer holds an
-            inode for every path of its manifest.
+            Where [`veneer-helper`](#conf-veneer-helper) keeps the veneer images
+            or metadata trees it writes. When the kernel and helper support
+            file-backed EROFS, each veneer is stored directly in this directory
+            as a single `.erofs` image; otherwise Nix mounts a tmpfs of its own
+            there, sized by [`veneer-cache-size`](#conf-veneer-cache-size).
         )"};
 
     Setting<uint64_t> veneerCacheSize{
@@ -514,11 +515,11 @@ public:
         R"(
             *Linux only*
 
-            How many bytes of kernel memory the veneers in
-            [`veneer-cache-dir`](#conf-veneer-cache-dir) may take, about 1.1 KiB
-            for each path. Writing a veneer evicts the least recently used ones
-            no build mounts until they fit, and the garbage collector evicts
-            the veneers of the manifests it deletes.
+            How many bytes the cached veneers in
+            [`veneer-cache-dir`](#conf-veneer-cache-dir) may take. Writing a
+            veneer evicts the least recently used ones no build mounts until
+            they fit, and the garbage collector evicts the veneers of the
+            manifests it deletes.
         )"};
 #endif
 

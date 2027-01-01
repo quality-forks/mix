@@ -24,6 +24,9 @@
 #include "sandbox-helper.hh"
 
 #include <algorithm>
+#include <array>
+#include <map>
+#include <mutex>
 #include <ranges>
 #include <string_view>
 #include <cassert>
@@ -117,6 +120,10 @@ static int mount_setattr(int dirfd, const char * path, unsigned int flags, struc
 
 #ifndef MOUNT_ATTR_IDMAP
 #  define MOUNT_ATTR_IDMAP 0x00100000
+#endif
+
+#ifndef FSCONFIG_SET_FD
+#  define FSCONFIG_SET_FD 5
 #endif
 
 #if !HAVE_FSMOUNT
@@ -922,6 +929,149 @@ static void mountVeneerCache(
         throw SysError("mounting a tmpfs on the veneer cache %s", PathFmt(cache));
 }
 
+/**
+ * Minimal 3-block (12 KiB) uncompressed EROFS image containing only an empty
+ * root directory, used once to probe kernel file-backed EROFS and overlayfs
+ * `FSCONFIG_SET_FD` support on the cache filesystem.
+ */
+static std::string makeErofsProbeImage()
+{
+    constexpr size_t blockSize = 4096;
+    std::string img(3 * blockSize, '\0');
+    auto put16 = [&](size_t off, uint16_t v) {
+        img[off] = char(v & 0xff);
+        img[off + 1] = char((v >> 8) & 0xff);
+    };
+    auto put32 = [&](size_t off, uint32_t v) {
+        for (size_t i = 0; i < 4; ++i)
+            img[off + i] = char((v >> (i * 8)) & 0xff);
+    };
+    auto put64 = [&](size_t off, uint64_t v) {
+        for (size_t i = 0; i < 8; ++i)
+            img[off + i] = char((v >> (i * 8)) & 0xff);
+    };
+
+    constexpr size_t sb = 1024;
+    put32(sb + 0, 0xE0F5E1E2U);
+    img[sb + 12] = 12;
+    put16(sb + 14, 0);
+    put64(sb + 16, 1);
+    put64(sb + 24, 315532800);
+    put32(sb + 36, 3);
+    put32(sb + 40, 2);
+    put32(sb + 44, 1);
+    img[sb + 54] = 0x50;
+    img[sb + 56] = char(0x80);
+    put32(sb + 80, 0x4);
+
+    constexpr size_t xoff = blockSize;
+    constexpr std::string_view metacopy = "overlay.metacopy";
+    img[xoff + 0] = char(metacopy.size());
+    img[xoff + 1] = 4;
+    std::copy(metacopy.begin(), metacopy.end(), img.begin() + xoff + 4);
+
+    constexpr size_t roff = 2 * blockSize;
+    put16(roff + 0, 2U << 1);
+    put16(roff + 4, 0040755);
+    put16(roff + 6, 2);
+    put32(roff + 8, 27);
+    put32(roff + 20, 1);
+    put64(roff + 32, 0);
+    put16(roff + 40, 24);
+    img[roff + 42] = 2;
+    put64(roff + 44, 0);
+    put16(roff + 52, 25);
+    img[roff + 54] = 2;
+    img[roff + 56] = '.';
+    img[roff + 57] = '.';
+    img[roff + 58] = '.';
+    return img;
+}
+
+static AutoCloseFD mountErofsDetached(const std::filesystem::path & image)
+{
+    AutoCloseFD fs = fsopen("erofs", FSOPEN_CLOEXEC);
+    if (!fs)
+        throw SysError("opening an erofs context for %s", PathFmt(image));
+    if (fsconfig(fs.get(), FSCONFIG_SET_STRING, "source", image.c_str(), 0) == -1)
+        throw SysError("configuring erofs source %s", PathFmt(image));
+    if (fsconfig(fs.get(), FSCONFIG_CMD_CREATE, nullptr, nullptr, 0) == -1)
+        throw SysError("creating erofs superblock for %s", PathFmt(image));
+    AutoCloseFD mnt =
+        fsmount(fs.get(), FSMOUNT_CLOEXEC, MOUNT_ATTR_RDONLY | MOUNT_ATTR_NOSUID | MOUNT_ATTR_NODEV);
+    if (!mnt)
+        throw SysError("mounting erofs image %s", PathFmt(image));
+    return mnt;
+}
+
+/**
+ * Probes once per `(helper, cache)` pair whether `helper` supports `--erofs`
+ * and this kernel supports detached file-backed EROFS attached to overlayfs
+ * via `FSCONFIG_SET_FD` on `cache`'s filesystem.
+ */
+static bool probeErofsVeneers(
+    const std::filesystem::path & helper,
+    const std::filesystem::path & cache,
+    const std::filesystem::path & realStoreDir)
+{
+    static std::mutex mu;
+    static std::map<std::pair<std::string, std::string>, bool> probed;
+    auto key = std::pair{helper.native(), cache.native()};
+    {
+        std::lock_guard lock(mu);
+        if (auto it = probed.find(key); it != probed.end())
+            return it->second;
+    }
+
+    bool helperSupports = false;
+    try {
+        auto help = runProgram(helper, false, {"veneer", "build", "--help"});
+        helperSupports = help.find("--erofs") != std::string::npos;
+    } catch (Error &) {
+        helperSupports = false;
+    }
+    if (!helperSupports) {
+        std::lock_guard lock(mu);
+        probed.emplace(std::move(key), false);
+        return false;
+    }
+
+    createDirs(cache);
+    auto probePath =
+        cache / fmt(".erofs-probe.%d.%d", getpid(), std::hash<std::thread::id>{}(std::this_thread::get_id()));
+    auto probeData = makeErofsProbeImage();
+    AutoCloseFD probeFd = open(probePath.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+    if (!probeFd) {
+        // Don't poison the cache if the cache filesystem is transiently out of space or inodes.
+        return false;
+    }
+    Finally unlinkProbe([&] { ::unlink(probePath.c_str()); });
+    try {
+        writeFull(probeFd.get(), probeData);
+    } catch (SysError &) {
+        return false;
+    }
+    probeFd.close();
+
+    bool supported = false;
+    try {
+        AutoCloseFD erofsMnt = mountErofsDetached(probePath);
+        AutoCloseFD ovl = fsopen("overlay", FSOPEN_CLOEXEC);
+        if (ovl
+            && fsconfig(ovl.get(), FSCONFIG_SET_FD, "lowerdir+", nullptr, erofsMnt.get()) == 0
+            && fsconfig(ovl.get(), FSCONFIG_SET_STRING, "datadir+", realStoreDir.c_str(), 0) == 0
+            && fsconfig(ovl.get(), FSCONFIG_SET_STRING, "metacopy", "on", 0) == 0
+            && fsconfig(ovl.get(), FSCONFIG_CMD_CREATE, nullptr, nullptr, 0) == 0)
+            supported = true;
+    } catch (Error &) {
+        supported = false;
+    }
+
+    std::lock_guard lock(mu);
+    probed.emplace(std::move(key), supported);
+    return supported;
+}
+
 LinuxVeneer mountLinuxVeneer(
     BuildingStore & store,
     const StorePath & drvPath,
@@ -937,22 +1087,27 @@ LinuxVeneer mountLinuxVeneer(
         throw Error("'%s' mounts veneers, but 'veneer-helper' is not set", store.printStorePath(drvPath));
     if (getuid() != 0)
         throw Error("'%s' mounts veneers, which only Nix running as root can", store.printStorePath(drvPath));
-    mountVeneerCache(
-        *helper, localSettings.veneerCacheDir.get(), localSettings.veneerCacheSize.get(), store.getRealStoreDir());
+
+    auto & cache = localSettings.veneerCacheDir.get();
+    bool useErofs = probeErofsVeneers(*helper, cache, store.getRealStoreDir());
+    if (!useErofs)
+        mountVeneerCache(*helper, cache, localSettings.veneerCacheSize.get(), store.getRealStoreDir());
 
     OsStrings args{
         "veneer",
         "build",
         "--cache",
-        localSettings.veneerCacheDir.get().native(),
+        cache.native(),
         "--store-dir",
         store.storeDir,
         "--size",
         std::to_string(localSettings.veneerCacheSize.get()),
         "--spill",
         (topTmpDir / "veneer-trees" / std::to_string(index)).native(),
-        store.toRealPath(manifest).native(),
     };
+    if (useErofs)
+        args.emplace_back("--erofs");
+    args.emplace_back(store.toRealPath(manifest).native());
 
     /* Only a veneer the cache lacks needs the manifest's references, which
        for a source veneer are a store path for every file. */
@@ -978,21 +1133,24 @@ LinuxVeneer mountLinuxVeneer(
        the lock on it, after which the path names nothing. */
     LinuxVeneer veneer{.target = target, .writable = writable};
     try {
-        std::vector<std::filesystem::path> trees;
-        auto lockAll = [&] {
+        std::vector<std::pair<std::filesystem::path, bool>> layers;
+        auto lockAll = [&](const std::vector<std::filesystem::path> & built) {
             veneer.locks.clear();
-            for (auto & tree : trees) {
-                AutoCloseFD lock = open(tree.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+            layers.clear();
+            for (auto & layer : built) {
+                AutoCloseFD lock = open(layer.c_str(), O_RDONLY | O_CLOEXEC);
                 if (!lock) {
                     if (errno != ENOENT)
-                        throw SysError("opening the veneer %s", PathFmt(tree));
+                        throw SysError("opening the veneer %s", PathFmt(layer));
                     return false;
                 }
                 if (flock(lock.get(), LOCK_SH) == -1)
-                    throw SysError("locking the veneer %s", PathFmt(tree));
+                    throw SysError("locking the veneer %s", PathFmt(layer));
+                auto lockedStat = nix::fstat(lock.get());
                 struct stat st;
-                if (stat(tree.c_str(), &st) == -1 || st.st_ino != nix::fstat(lock.get()).st_ino)
+                if (stat(layer.c_str(), &st) == -1 || st.st_ino != lockedStat.st_ino)
                     return false;
+                layers.emplace_back(layer, S_ISREG(lockedStat.st_mode));
                 veneer.locks.push_back(std::move(lock));
             }
             return true;
@@ -1000,16 +1158,29 @@ LinuxVeneer mountLinuxVeneer(
         for (int attempt = 0;; ++attempt) {
             if (attempt == 3)
                 throw Error("the veneer was evicted while it was being mounted");
-            trees = build();
-            if (lockAll())
+            if (lockAll(build()))
                 break;
         }
 
-        std::vector<std::pair<const char *, std::string>> options;
-        for (auto & tree : trees)
-            options.emplace_back("lowerdir+", tree.native());
-        options.emplace_back("datadir+", store.getRealStoreDir().native());
-        options.emplace_back("metacopy", "on");
+        AutoCloseFD fs = fsopen("overlay", FSOPEN_CLOEXEC);
+        if (!fs)
+            throw SysError("opening an overlay");
+        std::vector<AutoCloseFD> erofsMounts;
+        for (auto & [layer, isFile] : layers) {
+            if (isFile) {
+                AutoCloseFD erofsMnt = mountErofsDetached(layer);
+                if (fsconfig(fs.get(), FSCONFIG_SET_FD, "lowerdir+", nullptr, erofsMnt.get()) == -1)
+                    throw SysError("attaching erofs layer %s to the overlay", PathFmt(layer));
+                erofsMounts.push_back(std::move(erofsMnt));
+            } else {
+                if (fsconfig(fs.get(), FSCONFIG_SET_STRING, "lowerdir+", layer.c_str(), 0) == -1)
+                    throw SysError("setting 'lowerdir+' of the overlay");
+            }
+        }
+        std::vector<std::pair<const char *, std::string>> options{
+            {"datadir+", store.getRealStoreDir().native()},
+            {"metacopy", "on"},
+        };
         if (writable) {
             auto changes = topTmpDir / "veneers" / std::to_string(index);
             createDirs(changes / "upper");
@@ -1017,15 +1188,12 @@ LinuxVeneer mountLinuxVeneer(
             options.emplace_back("upperdir", (changes / "upper").native());
             options.emplace_back("workdir", (changes / "work").native());
         }
-
-        AutoCloseFD fs = fsopen("overlay", FSOPEN_CLOEXEC);
-        if (!fs)
-            throw SysError("opening an overlay");
         for (auto & [key, value] : options)
             if (fsconfig(fs.get(), FSCONFIG_SET_STRING, key, value.c_str(), 0) == -1)
                 throw SysError("setting '%s' of the overlay", key);
         if (fsconfig(fs.get(), FSCONFIG_CMD_CREATE, nullptr, nullptr, 0) == -1)
             throw SysError("creating the overlay");
+        erofsMounts.clear();
         veneer.mount = fsmount(
             fs.get(), FSMOUNT_CLOEXEC, (writable ? 0 : MOUNT_ATTR_RDONLY) | MOUNT_ATTR_NOSUID | MOUNT_ATTR_NODEV);
         if (!veneer.mount)
